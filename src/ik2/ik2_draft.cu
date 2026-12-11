@@ -40,6 +40,169 @@ float bf(uint16_t b) {
     std::memcpy(&f, &u, 4);
     return f;
 }
+uint16_t f2bf(float x) {
+    uint32_t u;
+    std::memcpy(&u, &x, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t) ((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+}
+uint16_t f2h_host(float x) { return __half_as_ushort(__float2half_rn(x)); }
+float h2f_host(uint16_t h) { return __half2float(__ushort_as_half(h)); }
+
+// ---- minimal GGUF reader for DSpark drafter checkpoints (Inkling & Caveling layouts)
+struct GgufTensor {
+    std::vector<int64_t> dims;   // inner-first (GGUF order: ne[0], ne[1], ...)
+    uint32_t type = 0;
+    uint64_t offset = 0;
+    size_t elements() const {
+        size_t n = 1;
+        for (int64_t d : dims) n *= (size_t) d;
+        return n;
+    }
+};
+struct GgufFile {
+    std::string path;
+    uint64_t data0 = 0;
+    std::map<std::string, GgufTensor> t;
+};
+
+bool is_gguf_file(const std::string& path) {
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    char magic[4] = {};
+    const bool ok = std::fread(magic, 1, 4, fp) == 4 && std::memcmp(magic, "GGUF", 4) == 0;
+    std::fclose(fp);
+    return ok;
+}
+
+template <class T>
+T gguf_read(FILE* fp) {
+    T v{};
+    if (std::fread(&v, sizeof(T), 1, fp) != 1) throw std::runtime_error("drafter: truncated GGUF");
+    return v;
+}
+std::string gguf_read_str(FILE* fp) {
+    const uint64_t n = gguf_read<uint64_t>(fp);
+    if (n > (1u << 26)) throw std::runtime_error("drafter: bad GGUF string");
+    std::string s(n, '\0');
+    if (n && std::fread(&s[0], 1, n, fp) != n) throw std::runtime_error("drafter: truncated GGUF string");
+    return s;
+}
+void gguf_skip_val(FILE* fp, uint32_t ty) {
+    static const int kSizes[] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+    if (ty == 8) {
+        (void) gguf_read_str(fp);
+    } else if (ty == 9) {
+        const uint32_t et = gguf_read<uint32_t>(fp);
+        const uint64_t len = gguf_read<uint64_t>(fp);
+        for (uint64_t i = 0; i < len; ++i) gguf_skip_val(fp, et);
+    } else if (ty < 13 && kSizes[ty] > 0) {
+        if (_fseeki64(fp, kSizes[ty], SEEK_CUR) != 0) throw std::runtime_error("drafter: GGUF seek failed");
+    } else {
+        throw std::runtime_error("drafter: unknown GGUF kv type " + std::to_string(ty));
+    }
+}
+
+GgufFile gguf_open(const std::string& path) {
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) throw std::runtime_error("drafter: cannot open " + path);
+    try {
+        char magic[4] = {};
+        if (std::fread(magic, 1, 4, fp) != 4 || std::memcmp(magic, "GGUF", 4) != 0)
+            throw std::runtime_error("drafter: not a GGUF file");
+        const uint32_t ver = gguf_read<uint32_t>(fp);
+        if (ver < 2 || ver > 3) throw std::runtime_error("drafter: unsupported GGUF version " + std::to_string(ver));
+        const uint64_t n_tensors = gguf_read<uint64_t>(fp);
+        const uint64_t n_kv = gguf_read<uint64_t>(fp);
+        uint64_t align = 32;
+        for (uint64_t i = 0; i < n_kv; ++i) {
+            const std::string key = gguf_read_str(fp);
+            const uint32_t ty = gguf_read<uint32_t>(fp);
+            if (key == "general.alignment" && ty == 4) align = gguf_read<uint32_t>(fp);
+            else if (key == "general.alignment" && ty == 10) align = gguf_read<uint64_t>(fp);
+            else gguf_skip_val(fp, ty);
+        }
+        GgufFile f;
+        f.path = path;
+        for (uint64_t i = 0; i < n_tensors; ++i) {
+            const std::string name = gguf_read_str(fp);
+            const uint32_t nd = gguf_read<uint32_t>(fp);
+            GgufTensor gt;
+            gt.dims.resize(nd);
+            for (uint32_t d = 0; d < nd; ++d) gt.dims[d] = (int64_t) gguf_read<uint64_t>(fp);
+            gt.type = gguf_read<uint32_t>(fp);
+            gt.offset = gguf_read<uint64_t>(fp);
+            f.t[name] = std::move(gt);
+        }
+        const uint64_t pos = (uint64_t) _ftelli64(fp);
+        f.data0 = (pos + align - 1) / align * align;
+        std::fclose(fp);
+        return f;
+    } catch (...) {
+        std::fclose(fp);
+        throw;
+    }
+}
+
+std::vector<float> gguf_f32(const GgufFile& f, const std::string& name, size_t expect = 0) {
+    auto it = f.t.find(name);
+    if (it == f.t.end()) throw std::runtime_error("drafter: no GGUF tensor " + name);
+    const GgufTensor& gt = it->second;
+    const size_t n = gt.elements();
+    if (expect && n != expect)
+        throw std::runtime_error("drafter: " + name + " has " + std::to_string(n) + " elems, expected " +
+                                 std::to_string(expect));
+    size_t nbytes = 0;
+    if (gt.type == 0) nbytes = n * 4;
+    else if (gt.type == 1 || gt.type == 30) nbytes = n * 2;
+    else if (k::block_values((int) gt.type)) nbytes = (n / k::block_values((int) gt.type)) * k::block_bytes((int) gt.type);
+    else throw std::runtime_error("drafter: unsupported GGUF type " + std::to_string(gt.type) + " on " + name);
+    std::vector<uint8_t> raw(nbytes);
+    FILE* fp = std::fopen(f.path.c_str(), "rb");
+    if (!fp) throw std::runtime_error("drafter: cannot open " + f.path);
+    const bool ok = _fseeki64(fp, (int64_t) (f.data0 + gt.offset), SEEK_SET) == 0 &&
+                    std::fread(raw.data(), 1, nbytes, fp) == nbytes;
+    std::fclose(fp);
+    if (!ok) throw std::runtime_error("drafter: GGUF read failed on " + name);
+    std::vector<float> out(n);
+    if (gt.type == 0) {
+        std::memcpy(out.data(), raw.data(), n * 4);
+    } else if (gt.type == 1) {
+        const uint16_t* p = (const uint16_t*) raw.data();
+        for (size_t i = 0; i < n; ++i) out[i] = h2f_host(p[i]);
+    } else if (gt.type == 30) {
+        const uint16_t* p = (const uint16_t*) raw.data();
+        for (size_t i = 0; i < n; ++i) out[i] = bf(p[i]);
+    } else {
+        k::decode_host((int) gt.type, raw.data(), n, out.data());
+    }
+    return out;
+}
+
+std::vector<uint16_t> gguf_bf16(const GgufFile& f, const std::string& name, size_t expect = 0) {
+    auto it = f.t.find(name);
+    if (it == f.t.end()) throw std::runtime_error("drafter: no GGUF tensor " + name);
+    const GgufTensor& gt = it->second;
+    const size_t n = gt.elements();
+    if (expect && n != expect)
+        throw std::runtime_error("drafter: " + name + " has " + std::to_string(n) + " elems, expected " +
+                                 std::to_string(expect));
+    if (gt.type == 30) {
+        std::vector<uint16_t> out(n);
+        FILE* fp = std::fopen(f.path.c_str(), "rb");
+        if (!fp) throw std::runtime_error("drafter: cannot open " + f.path);
+        const bool ok = _fseeki64(fp, (int64_t) (f.data0 + gt.offset), SEEK_SET) == 0 &&
+                        std::fread(out.data(), 2, n, fp) == n;
+        std::fclose(fp);
+        if (!ok) throw std::runtime_error("drafter: GGUF read failed on " + name);
+        return out;
+    }
+    const auto fv = gguf_f32(f, name, expect);
+    std::vector<uint16_t> out(n);
+    for (size_t i = 0; i < n; ++i) out[i] = f2bf(fv[i]);
+    return out;
+}
 
 // ---- safetensors: the header's tensors (name -> dtype, shape, byte range)
 struct StTensor {
@@ -149,10 +312,15 @@ struct Drafter {
     float *alpha, *norm, *mask, *mk_dflare, *rnn_b;
     uint16_t *w1, *rnn_w;
     std::vector<uint16_t> hout_w, hout_b;   // host BF16, for the fold
-    uint16_t *fold_w = nullptr, *fold_b = nullptr;   // FP16 [R][n_rows], [n_rows]
+    bool prefolded = false;                 // Caveling GGUF: markov_w2.weight + markov_w2.bias already pre-folded
+    std::vector<uint16_t> prefold_w;        // host FP16 [V][R]
+    std::vector<uint16_t> prefold_b;        // host FP16 [V]
+    uint16_t *fold_w = nullptr, *fold_b = nullptr;   // FP16 [R][n_rows] (or [n_rows][R] if shortlist), [n_rows]
     int n_rows = 0;
     const int8_t* head_q8 = nullptr;      // the target's head as planar Q8_0 (set_head_q8): the base logits through it
     const uint16_t* head_q8d = nullptr;
+    int head_type = -1;                   // raw GGUF blocks head (set_head_raw, e.g. Q5_K)
+    const uint8_t* head_raw = nullptr;
     int* shortlist = nullptr;
     float* shortlist_scores = nullptr;
     cublasHandle_t blas;
@@ -164,6 +332,18 @@ struct Drafter {
     __half* x16;
     int *pos, *ctx_pos, *toks;
     int* h_out = nullptr;   // pinned host [kBlock - 1]
+    // CUDA graph capture for propose()
+    bool use_graph = true;
+    int* h_meta = nullptr;       // pinned host [2]: {P, anchor}
+    int* d_meta = nullptr;       // device [2]: {P, anchor}
+    float* anchor_buf = nullptr; // device [C] fixed input buffer for graph replay
+    struct PGraph {
+        int calls = 0;
+        const uint16_t* lm_f16 = nullptr;
+        int n_rows = 0, n_vocab = 0;
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+    } pgraph[kBlock];
 };
 
 namespace {
@@ -184,7 +364,18 @@ __global__ void init_block_kernel(const float* anchor_h, const float* mask, floa
         if (threadIdx.x < T) pos[threadIdx.x] = P + threadIdx.x;
         if (threadIdx.x == 0) toks[0] = anchor;
     }
-    if (c < C) res[(size_t) t * C + c] = (t == 0 ? anchor_h : mask)[c];
+    if (c < C) res[(size_t) t * C + c] = t == 0 ? anchor_h[c] : mask[(size_t) (t - 1) * C + c];
+}
+
+__global__ void init_block_at_kernel(const float* anchor_h, const float* mask, float* res, int* pos, int* toks, int T,
+                                     int C, const int* meta) {
+    const int t = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t == 0 && blockIdx.x == 0) {
+        if (threadIdx.x < T) pos[threadIdx.x] = meta[0] + threadIdx.x;
+        if (threadIdx.x == 0) toks[0] = meta[1];
+    }
+    if (c < C) res[(size_t) t * C + c] = t == 0 ? anchor_h[c] : mask[(size_t) (t - 1) * C + c];
 }
 
 __global__ void f16_to_f32_kernel(const uint16_t* src, size_t n, float* dst) {
@@ -219,15 +410,36 @@ __global__ void fold_vocab_rows(const float* src, int m, int r0, int R, uint16_t
         dst[(size_t)(r0 + i) * R + r] = __half_as_ushort(__float2half_rn(src[(size_t)r * m + i]));
     }
 }
-__global__ void shortlist_gemv(const int* ids, int n, const uint16_t* W, const float* x, const float* base,
-                               const uint16_t* bias, int R, float* scores) {
+__global__ void shortlist_gemv(const int* ids, int n, const uint16_t* __restrict__ W, const float* __restrict__ x,
+                               const float* __restrict__ base, const uint16_t* __restrict__ bias, int R,
+                               float* scores) {
     const int lane = threadIdx.x & 31;
-    const int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const int i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (i >= n) return;
     const int token = ids[i];
+    const uint16_t* wr = W + (size_t) token * R;
     float dot = 0.0f;
-    for (int r = lane; r < R; r += 32)
-        dot = fmaf(__half2float(__ushort_as_half(W[(size_t)token * R + r])), x[r], dot);
+    if ((R & 7) == 0 && (((uintptr_t) wr | (uintptr_t) x) & 15) == 0) {
+        const uint4* w8 = (const uint4*) wr;
+        const float4* x4 = (const float4*) x;
+        const int n8 = R >> 3;
+        for (int k = lane; k < n8; k += 32) {
+            const uint4 wv = __ldg(w8 + k);
+            const float4 xa = __ldg(x4 + 2 * k);
+            const float4 xb = __ldg(x4 + 2 * k + 1);
+            const __half2 h0 = *reinterpret_cast<const __half2*>(&wv.x);
+            const __half2 h1 = *reinterpret_cast<const __half2*>(&wv.y);
+            const __half2 h2 = *reinterpret_cast<const __half2*>(&wv.z);
+            const __half2 h3 = *reinterpret_cast<const __half2*>(&wv.w);
+            const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
+            const float2 f2 = __half22float2(h2), f3 = __half22float2(h3);
+            dot += f0.x * xa.x + f0.y * xa.y + f1.x * xa.z + f1.y * xa.w +
+                   f2.x * xb.x + f2.y * xb.y + f3.x * xb.z + f3.y * xb.w;
+        }
+    } else {
+        for (int r = lane; r < R; r += 32)
+            dot = fmaf(__half2float(__ushort_as_half(__ldg(wr + r))), __ldg(x + r), dot);
+    }
     for (int step = 16; step; step >>= 1) dot += __shfl_down_sync(0xffffffff, dot, step);
     if (lane == 0) scores[i] = dot + base[token] + __half2float(__ushort_as_half(bias[token]));
 }
@@ -239,13 +451,16 @@ uint16_t* up16(Drafter* d, const std::vector<uint16_t>& v) {
     d->vram += v.size() * 2;
     return p;
 }
-float* up32(Drafter* d, const std::vector<uint16_t>& v) {
-    std::vector<float> f(v.size());
-    for (size_t i = 0; i < v.size(); ++i) f[i] = bf(v[i]);
+float* up32_f(Drafter* d, const std::vector<float>& f) {
     float* p = dalloc<float>(f.size());
     cu(cudaMemcpy(p, f.data(), f.size() * 4, cudaMemcpyHostToDevice), "upload");
     d->vram += f.size() * 4;
     return p;
+}
+float* up32(Drafter* d, const std::vector<uint16_t>& v) {
+    std::vector<float> f(v.size());
+    for (size_t i = 0; i < v.size(); ++i) f[i] = bf(v[i]);
+    return up32_f(d, f);
 }
 
 // Y [T][N] (ldy) = X [T][K] BF16 . W [N][K]^T BF16, F32 sums
@@ -262,7 +477,7 @@ void gemm_h(Drafter* d, const uint16_t* W, int N, int K, const void* X, int T, f
        "gemm_h");
 }
 
-void layer_attn(Drafter* d, DLayer& l, int P, float* out) {
+void layer_attn(Drafter* d, DLayer& l, int P, float* out, bool use_dev_pos) {
     const int T = kBlock, HD = d->H * 128, KD = d->KV * 128;
     k::to_bf16(d->h, (size_t) T * d->C, d->hb, d->s);
     gemm_bf(d, l.wq, HD, d->C, d->hb, T, d->q, HD);
@@ -272,15 +487,25 @@ void layer_attn(Drafter* d, DLayer& l, int P, float* out) {
     k::rms(d->kk, l.k_norm, T * d->KV, 128, d->eps, d->kk, d->s);
     k::rope_neox(d->q, T, d->H, d->pos, d->theta, d->s);
     k::rope_neox(d->kk, T, d->KV, d->pos, d->theta, d->s);
-    // Local layers (0, 1, 3, 4) match SGLang inkling2_mtp.py's window_anchor_at_start=True with window=1024:
-    // every query in the block [P .. P+7] sees context [max(0, P - 1023) .. P-1] plus all 8 block tokens.
-    const int k_lo = l.local ? std::max(0, P - 1023) : std::max(0, P - l.cap);
-    if (l.kc16)
-        k::draft_attn_f16(d->q, l.kc16, l.vc16, k_lo, P, d->kk, d->vv, T, d->H, d->KV, 1.0f / std::sqrt(128.0f),
+    // Local layers match window=1024 (context [max(0, P - 1023) .. P-1] plus all 8 block tokens).
+    if (use_dev_pos) {
+        const int window = l.local ? 1023 : l.cap;
+        const int S = l.local ? 4 : 16;
+        if (l.kc16)
+            k::draft_attn_f16_at(d->q, l.kc16, l.vc16, d->d_meta, window, d->kk, d->vv, T, d->H, d->KV, S,
+                                 1.0f / std::sqrt(128.0f), d->scratch, d->o, d->s, l.cap);
+        else
+            k::draft_attn_at(d->q, l.kc, l.vc, d->d_meta, window, d->kk, d->vv, T, d->H, d->KV, S,
+                             1.0f / std::sqrt(128.0f), d->scratch, d->o, d->s, l.cap);
+    } else {
+        const int k_lo = l.local ? std::max(0, P - 1023) : std::max(0, P - l.cap);
+        if (l.kc16)
+            k::draft_attn_f16(d->q, l.kc16, l.vc16, k_lo, P, d->kk, d->vv, T, d->H, d->KV, 1.0f / std::sqrt(128.0f),
+                              d->scratch, d->o, d->s, l.cap);
+        else
+            k::draft_attn(d->q, l.kc, l.vc, k_lo, P, d->kk, d->vv, T, d->H, d->KV, 1.0f / std::sqrt(128.0f),
                           d->scratch, d->o, d->s, l.cap);
-    else
-        k::draft_attn(d->q, l.kc, l.vc, k_lo, P, d->kk, d->vv, T, d->H, d->KV, 1.0f / std::sqrt(128.0f), d->scratch,
-                      d->o, d->s, l.cap);
+    }
     k::to_bf16(d->o, (size_t) T * HD, d->hb, d->s);
     gemm_bf(d, l.wo, d->C, HD, d->hb, T, out, d->C);
 }
@@ -301,9 +526,9 @@ const std::vector<int>& tap_layers() {
 }
 
 Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cudaStream_t s) {
-    const StFile f = st_open(path);
     auto* d = new Drafter;
     d->C = C, d->ctx = ctx, d->blas = blas, d->s = s;
+    d->use_graph = !(getenv("IK2_DRAFT_GRAPH") && !std::atoi(getenv("IK2_DRAFT_GRAPH")));
     {
         // (IK2_DRAFT_CTX: the positions the layer without a window sees, the last ones; default the whole context)
         const int want = getenv("IK2_DRAFT_CTX") ? std::atoi(getenv("IK2_DRAFT_CTX")) : ctx;
@@ -318,71 +543,188 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
         throw std::runtime_error("drafter: unsupported target width");
     }
     const int layers = mini ? 3 : 5;
-    const int64_t H = d->H, KV = d->KV, F = d->F, R = d->R;
-    {
-        auto it = f.t.find("markov_head.markov_w1.weight");
-        if (it == f.t.end() || it->second.shape.size() != 2) throw std::runtime_error("drafter: no markov_w1");
-        d->V = (int) it->second.shape[0];
-    }
-    // fuse_weight [6][8] -> softmax over each row
-    {
-        const auto fw = st_bf16(f, "fuse_weight", {layers + 1, d->taps});
-        std::vector<float> a(fw.size());
-        for (int r = 0; r <= layers; ++r) {
-            float m = -1e30f, sum = 0;
-            for (int t = 0; t < d->taps; ++t) m = std::max(m, bf(fw[r * d->taps + t]));
-            for (int t = 0; t < d->taps; ++t) sum += (a[r * d->taps + t] = std::exp(bf(fw[r * d->taps + t]) - m));
-            for (int t = 0; t < d->taps; ++t) a[r * d->taps + t] /= sum;
-        }
-        d->alpha = dalloc<float>(a.size());
-        cu(cudaMemcpy(d->alpha, a.data(), a.size() * 4, cudaMemcpyHostToDevice), "alpha");
-    }
     const int local_ids[] = {0, 1, 3, 4};
-    d->L.resize(layers);
-    for (int i = 0; i < layers; ++i) {
-        DLayer& l = d->L[i];
-        const std::string b = "layers." + std::to_string(i) + ".";
-        l.local = mini ? i != 1 : std::find(std::begin(local_ids), std::end(local_ids), i) != std::end(local_ids);
-        l.in_norm = up32(d, st_bf16(f, b + "input_layernorm.weight", {C}));
-        l.post_norm = up32(d, st_bf16(f, b + "post_attention_layernorm.weight", {C}));
-        l.dflare = up32(d, st_bf16(f, b + "dflare_norm.weight", {C}));
-        l.q_norm = up32(d, st_bf16(f, b + "self_attn.q_norm.weight", {128}));
-        l.k_norm = up32(d, st_bf16(f, b + "self_attn.k_norm.weight", {128}));
-        l.k_norm_ctx = up32(d, st_bf16(f, b + "self_attn.k_norm_ctx.weight", {128}));
-        l.wq = up16(d, st_bf16(f, b + "self_attn.q_proj.weight", {H * 128, C}));
-        l.wk = up16(d, st_bf16(f, b + "self_attn.k_proj.weight", {KV * 128, C}));
-        l.wv = up16(d, st_bf16(f, b + "self_attn.v_proj.weight", {KV * 128, C}));
-        l.wo = up16(d, st_bf16(f, b + "self_attn.o_proj.weight", {C, H * 128}));
-        l.wkc = up16(d, st_bf16(f, b + "self_attn.k_proj_ctx.weight", {KV * 128, C}));
-        l.wvc = up16(d, st_bf16(f, b + "self_attn.v_proj_ctx.weight", {KV * 128, C}));
+
+    if (is_gguf_file(path)) {
+        const GgufFile f = gguf_open(path);
+        const bool mainline = f.t.count("markov_ctx_mix.weight") > 0;
         {
-            auto g = st_bf16(f, b + "mlp.gate_proj.weight", {F, C});
-            const auto u = st_bf16(f, b + "mlp.up_proj.weight", {F, C});
-            g.insert(g.end(), u.begin(), u.end());   // gate's rows, then up's
-            l.wgu = up16(d, g);
+            auto it = f.t.find("markov_w1.weight");
+            if (it == f.t.end() || it->second.dims.size() != 2) throw std::runtime_error("drafter: no markov_w1.weight");
+            d->R = (int) it->second.dims[0];
+            d->V = (int) it->second.dims[1];
         }
-        l.wd = up16(d, st_bf16(f, b + "mlp.down_proj.weight", {C, F}));
-        if (l.local) {   // (a window of 1024: a ring of 2048 rows, F32)
-            l.cap = std::min(ctx, 2048);
-            l.kc = dalloc<float>((size_t) l.cap * KV * 128);
-            l.vc = dalloc<float>((size_t) l.cap * KV * 128);
-            d->vram += (size_t) l.cap * KV * 128 * 8;
-        } else {         // (the whole context, or IK2_DRAFT_CTX's last positions: FP16)
-            l.cap = d->cap;
-            l.kc16 = dalloc<uint16_t>((size_t) l.cap * KV * 128);
-            l.vc16 = dalloc<uint16_t>((size_t) l.cap * KV * 128);
-            d->vram += (size_t) l.cap * KV * 128 * 4;
+        {
+            auto it = f.t.find("blk.0.attn_q.weight");
+            if (it != f.t.end() && it->second.dims.size() == 2) d->H = (int) (it->second.dims[1] / 128);
+            auto itk = f.t.find("blk.0.attn_k.weight");
+            if (itk != f.t.end() && itk->second.dims.size() == 2) d->KV = (int) (itk->second.dims[1] / 128);
+            auto itf = f.t.find("blk.0.ffn_gate.weight");
+            if (itf != f.t.end() && itf->second.dims.size() == 2) d->F = (int) itf->second.dims[1];
         }
+        const int64_t H = d->H, KV = d->KV, F = d->F, R = d->R;
+        // Context-mix weights: Inkling GGUF stores pre-softmax dspark_fuse.weight; Caveling GGUF stores post-softmax
+        // per-layer blk.i.ctx_mix.weight + markov_ctx_mix.weight (already summing to 1.0).
+        {
+            std::vector<float> a((size_t) (layers + 1) * d->taps);
+            if (mainline) {
+                for (int r = 0; r < layers; ++r) {
+                    const auto v = gguf_f32(f, "blk." + std::to_string(r) + ".ctx_mix.weight", (size_t) d->taps);
+                    std::copy(v.begin(), v.end(), a.begin() + (size_t) r * d->taps);
+                }
+                const auto mv = gguf_f32(f, "markov_ctx_mix.weight", (size_t) d->taps);
+                std::copy(mv.begin(), mv.end(), a.begin() + (size_t) layers * d->taps);
+            } else {
+                const auto fw = gguf_f32(f, "dspark_fuse.weight", (size_t) (layers + 1) * d->taps);
+                for (int r = 0; r <= layers; ++r) {
+                    float m = -1e30f, sum = 0;
+                    for (int t = 0; t < d->taps; ++t) m = std::max(m, fw[(size_t) r * d->taps + t]);
+                    for (int t = 0; t < d->taps; ++t)
+                        sum += (a[(size_t) r * d->taps + t] = std::exp(fw[(size_t) r * d->taps + t] - m));
+                    for (int t = 0; t < d->taps; ++t) a[(size_t) r * d->taps + t] /= sum;
+                }
+            }
+            d->alpha = up32_f(d, a);
+        }
+        d->L.resize(layers);
+        for (int i = 0; i < layers; ++i) {
+            DLayer& l = d->L[i];
+            const std::string b = "blk." + std::to_string(i) + ".";
+            l.local = mini ? i != 1 : std::find(std::begin(local_ids), std::end(local_ids), i) != std::end(local_ids);
+            l.in_norm = up32_f(d, gguf_f32(f, b + "attn_norm.weight", (size_t) C));
+            l.post_norm = up32_f(d, gguf_f32(f, b + "ffn_norm.weight", (size_t) C));
+            l.dflare = up32_f(d, gguf_f32(f, b + (mainline ? "ctx_norm.weight" : "dflare_norm.weight"), (size_t) C));
+            l.q_norm = up32_f(d, gguf_f32(f, b + "attn_q_norm.weight", 128));
+            l.k_norm = up32_f(d, gguf_f32(f, b + "attn_k_norm.weight", 128));
+            l.k_norm_ctx = up32_f(d, gguf_f32(f, b + "attn_k_ctx_norm.weight", 128));
+            l.wq = up16(d, gguf_bf16(f, b + "attn_q.weight", (size_t) H * 128 * C));
+            l.wk = up16(d, gguf_bf16(f, b + "attn_k.weight", (size_t) KV * 128 * C));
+            l.wv = up16(d, gguf_bf16(f, b + "attn_v.weight", (size_t) KV * 128 * C));
+            l.wo = up16(d, gguf_bf16(f, b + "attn_output.weight", (size_t) C * H * 128));
+            l.wkc = up16(d, gguf_bf16(f, b + "attn_k_ctx.weight", (size_t) KV * 128 * C));
+            l.wvc = up16(d, gguf_bf16(f, b + "attn_v_ctx.weight", (size_t) KV * 128 * C));
+            {
+                auto g = gguf_bf16(f, b + "ffn_gate.weight", (size_t) F * C);
+                const auto u = gguf_bf16(f, b + "ffn_up.weight", (size_t) F * C);
+                g.insert(g.end(), u.begin(), u.end());
+                l.wgu = up16(d, g);
+            }
+            l.wd = up16(d, gguf_bf16(f, b + "ffn_down.weight", (size_t) C * F));
+            if (l.local) {
+                l.cap = std::min(ctx, 2048);
+                l.kc = dalloc<float>((size_t) l.cap * KV * 128);
+                l.vc = dalloc<float>((size_t) l.cap * KV * 128);
+                d->vram += (size_t) l.cap * KV * 128 * 8;
+            } else {
+                l.cap = d->cap;
+                l.kc16 = dalloc<uint16_t>((size_t) l.cap * KV * 128);
+                l.vc16 = dalloc<uint16_t>((size_t) l.cap * KV * 128);
+                d->vram += (size_t) l.cap * KV * 128 * 4;
+            }
+        }
+        d->norm = up32_f(d, gguf_f32(f, "output_norm.weight", (size_t) C));
+        {
+            const auto mk = gguf_f32(f, "mask_embd.weight");
+            std::vector<float> m7((size_t) (kBlock - 1) * C);
+            if (mk.size() == (size_t) C) {
+                for (int r = 0; r < kBlock - 1; ++r) std::copy(mk.begin(), mk.end(), m7.begin() + (size_t) r * C);
+            } else if (mk.size() == (size_t) (kBlock - 1) * C) {
+                m7 = mk;
+            } else {
+                throw std::runtime_error("drafter: unexpected mask_embd.weight size");
+            }
+            d->mask = up32_f(d, m7);
+        }
+        d->mk_dflare = up32_f(d, gguf_f32(f, mainline ? "markov_ctx_norm.weight" : "dspark_norm.weight", (size_t) C));
+        d->w1 = up16(d, gguf_bf16(f, "markov_w1.weight", (size_t) d->V * R));
+        d->rnn_w = up16(d, gguf_bf16(f, "joint_proj.weight", (size_t) 3 * R * (2 * R + 2 * C)));
+        d->rnn_b = up32_f(d, gguf_f32(f, "joint_proj.bias", (size_t) 3 * R));
+        if (f.t.count("markov_w2.weight")) {
+            d->prefolded = true;
+            const auto w2f = gguf_f32(f, "markov_w2.weight", (size_t) d->V * R);
+            d->prefold_w.resize(w2f.size());
+            for (size_t i = 0; i < w2f.size(); ++i) d->prefold_w[i] = f2h_host(w2f[i]);
+            const auto b2f = gguf_f32(f, "markov_w2.bias", (size_t) d->V);
+            d->prefold_b.resize(b2f.size());
+            for (size_t i = 0; i < b2f.size(); ++i) d->prefold_b[i] = f2h_host(b2f[i]);
+        } else {
+            d->hout_w = gguf_bf16(f, "dspark_hidden_out.weight", (size_t) C * R);
+            d->hout_b = gguf_bf16(f, "dspark_hidden_out.bias", (size_t) C);
+        }
+    } else {
+        const StFile f = st_open(path);
+        const int64_t H = d->H, KV = d->KV, F = d->F, R = d->R;
+        {
+            auto it = f.t.find("markov_head.markov_w1.weight");
+            if (it == f.t.end() || it->second.shape.size() != 2) throw std::runtime_error("drafter: no markov_w1");
+            d->V = (int) it->second.shape[0];
+        }
+        // fuse_weight [layers+1][taps] -> softmax over each row
+        {
+            const auto fw = st_bf16(f, "fuse_weight", {layers + 1, d->taps});
+            std::vector<float> a(fw.size());
+            for (int r = 0; r <= layers; ++r) {
+                float m = -1e30f, sum = 0;
+                for (int t = 0; t < d->taps; ++t) m = std::max(m, bf(fw[r * d->taps + t]));
+                for (int t = 0; t < d->taps; ++t) sum += (a[r * d->taps + t] = std::exp(bf(fw[r * d->taps + t]) - m));
+                for (int t = 0; t < d->taps; ++t) a[r * d->taps + t] /= sum;
+            }
+            d->alpha = up32_f(d, a);
+        }
+        d->L.resize(layers);
+        for (int i = 0; i < layers; ++i) {
+            DLayer& l = d->L[i];
+            const std::string b = "layers." + std::to_string(i) + ".";
+            l.local = mini ? i != 1 : std::find(std::begin(local_ids), std::end(local_ids), i) != std::end(local_ids);
+            l.in_norm = up32(d, st_bf16(f, b + "input_layernorm.weight", {C}));
+            l.post_norm = up32(d, st_bf16(f, b + "post_attention_layernorm.weight", {C}));
+            l.dflare = up32(d, st_bf16(f, b + "dflare_norm.weight", {C}));
+            l.q_norm = up32(d, st_bf16(f, b + "self_attn.q_norm.weight", {128}));
+            l.k_norm = up32(d, st_bf16(f, b + "self_attn.k_norm.weight", {128}));
+            l.k_norm_ctx = up32(d, st_bf16(f, b + "self_attn.k_norm_ctx.weight", {128}));
+            l.wq = up16(d, st_bf16(f, b + "self_attn.q_proj.weight", {H * 128, C}));
+            l.wk = up16(d, st_bf16(f, b + "self_attn.k_proj.weight", {KV * 128, C}));
+            l.wv = up16(d, st_bf16(f, b + "self_attn.v_proj.weight", {KV * 128, C}));
+            l.wo = up16(d, st_bf16(f, b + "self_attn.o_proj.weight", {C, H * 128}));
+            l.wkc = up16(d, st_bf16(f, b + "self_attn.k_proj_ctx.weight", {KV * 128, C}));
+            l.wvc = up16(d, st_bf16(f, b + "self_attn.v_proj_ctx.weight", {KV * 128, C}));
+            {
+                auto g = st_bf16(f, b + "mlp.gate_proj.weight", {F, C});
+                const auto u = st_bf16(f, b + "mlp.up_proj.weight", {F, C});
+                g.insert(g.end(), u.begin(), u.end());   // gate's rows, then up's
+                l.wgu = up16(d, g);
+            }
+            l.wd = up16(d, st_bf16(f, b + "mlp.down_proj.weight", {C, F}));
+            if (l.local) {   // (a window of 1024: a ring of 2048 rows, F32)
+                l.cap = std::min(ctx, 2048);
+                l.kc = dalloc<float>((size_t) l.cap * KV * 128);
+                l.vc = dalloc<float>((size_t) l.cap * KV * 128);
+                d->vram += (size_t) l.cap * KV * 128 * 8;
+            } else {         // (the whole context, or IK2_DRAFT_CTX's last positions: FP16)
+                l.cap = d->cap;
+                l.kc16 = dalloc<uint16_t>((size_t) l.cap * KV * 128);
+                l.vc16 = dalloc<uint16_t>((size_t) l.cap * KV * 128);
+                d->vram += (size_t) l.cap * KV * 128 * 4;
+            }
+        }
+        d->norm = up32(d, st_bf16(f, "norm.weight", {C}));
+        {
+            const auto mk1 = st_bf16(f, "mask_embed", {C});
+            std::vector<float> m7((size_t) (kBlock - 1) * C);
+            for (int r = 0; r < kBlock - 1; ++r)
+                for (int c = 0; c < C; ++c) m7[(size_t) r * C + c] = bf(mk1[c]);
+            d->mask = up32_f(d, m7);
+        }
+        d->mk_dflare = up32(d, st_bf16(f, "markov_head.dflare_norm.weight", {C}));
+        d->w1 = up16(d, st_bf16(f, "markov_head.markov_w1.weight", {d->V, R}));
+        d->rnn_w = up16(d, st_bf16(f, "markov_head.rnn_proj.weight", {3 * R, 2 * R + 2 * C}));
+        d->rnn_b = up32(d, st_bf16(f, "markov_head.rnn_proj.bias", {3 * R}));
+        d->hout_w = st_bf16(f, "markov_head.hidden_out.weight", {C, R});
+        d->hout_b = st_bf16(f, "markov_head.hidden_out.bias", {C});
     }
-    d->norm = up32(d, st_bf16(f, "norm.weight", {C}));
-    d->mask = up32(d, st_bf16(f, "mask_embed", {C}));
-    d->mk_dflare = up32(d, st_bf16(f, "markov_head.dflare_norm.weight", {C}));
-    d->w1 = up16(d, st_bf16(f, "markov_head.markov_w1.weight", {d->V, R}));
-    d->rnn_w = up16(d, st_bf16(f, "markov_head.rnn_proj.weight", {3 * R, 2 * R + 2 * C}));
-    d->rnn_b = up32(d, st_bf16(f, "markov_head.rnn_proj.bias", {3 * R}));
-    d->hout_w = st_bf16(f, "markov_head.hidden_out.weight", {C, R});
-    d->hout_b = st_bf16(f, "markov_head.hidden_out.bias", {C});
+
     // work buffers
+    const int64_t H = d->H, KV = d->KV, F = d->F, R = d->R;
     const size_t T = kBlock;
     d->x = dalloc<float>(T * C), d->res = dalloc<float>(T * C), d->h = dalloc<float>(T * C);
     d->q = dalloc<float>(T * H * 128), d->o = dalloc<float>(T * H * 128);
@@ -399,6 +741,9 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
     d->rnn_in = dalloc<uint16_t>(2 * R + 2 * C);
     d->x16 = dalloc<__half>((kBlock - 1) * (size_t) C);
     d->pos = dalloc<int>(T), d->ctx_pos = dalloc<int>(kMixRows), d->toks = dalloc<int>(kBlock);
+    d->d_meta = dalloc<int>(2);
+    d->anchor_buf = dalloc<float>(C);
+    cu(cudaHostAlloc(&d->h_meta, 2 * sizeof(int), cudaHostAllocDefault), "h_meta");
     cu(cudaHostAlloc(&d->h_out, (kBlock - 1) * sizeof(int), cudaHostAllocDefault), "h_out");
     return d;
 }
@@ -411,6 +756,29 @@ void fold(Drafter* d, const uint16_t* lm_f16, int n_rows) {
         d->shortlist = dalloc<int>((kBlock - 1) * stride);
         d->shortlist_scores = dalloc<float>(stride);
     }
+    d->fold_w = dalloc<uint16_t>((size_t) R * n_rows);
+    d->fold_b = dalloc<uint16_t>(n_rows);
+    d->base = dalloc<float>((size_t) (kBlock - 1) * n_rows);
+    if (d->prefolded) {
+        const int nv = std::min(d->V, n_rows);
+        if (d->shortlist) {
+            std::vector<uint16_t> w((size_t) n_rows * R, 0);
+            std::memcpy(w.data(), d->prefold_w.data(), (size_t) nv * R * 2);
+            cu(cudaMemcpy(d->fold_w, w.data(), w.size() * 2, cudaMemcpyHostToDevice), "prefold w");
+        } else {
+            std::vector<uint16_t> w((size_t) R * n_rows, 0);
+            for (int v = 0; v < nv; ++v)
+                for (int r = 0; r < R; ++r) w[(size_t) r * n_rows + v] = d->prefold_w[(size_t) v * R + r];
+            cu(cudaMemcpy(d->fold_w, w.data(), w.size() * 2, cudaMemcpyHostToDevice), "prefold wT");
+        }
+        std::vector<uint16_t> b((size_t) n_rows, 0);
+        std::memcpy(b.data(), d->prefold_b.data(), (size_t) nv * 2);
+        cu(cudaMemcpy(d->fold_b, b.data(), b.size() * 2, cudaMemcpyHostToDevice), "prefold b");
+        d->prefold_w.clear(), d->prefold_w.shrink_to_fit();
+        d->prefold_b.clear(), d->prefold_b.shrink_to_fit();
+        d->vram += ((size_t) R + 1) * n_rows * 2 + (size_t) (kBlock - 1) * n_rows * 4;
+        return;
+    }
     // fold_w [R][n_rows] = (lm . hidden_out)^T, fold_b [n_rows] = lm . b (stored as FP16 to halve Markov traffic).
     // Compute chunked in F32 (like inkling2_mtp.py's 4096-row double() fold) so BF16 hout_w/b never underflow FP16
     // before the C=4608 inner product, then round once to FP16.
@@ -418,6 +786,8 @@ void fold(Drafter* d, const uint16_t* lm_f16, int n_rows) {
     for (int c = 0; c < C; ++c)
         for (int r = 0; r < R; ++r) ht[(size_t) r * C + c] = bf(d->hout_w[(size_t) c * R + r]);
     for (int c = 0; c < C; ++c) hb[c] = bf(d->hout_b[c]);
+    d->hout_w.clear(), d->hout_w.shrink_to_fit();
+    d->hout_b.clear(), d->hout_b.shrink_to_fit();
     float *dht = dalloc<float>(ht.size()), *dhb = dalloc<float>(hb.size());
     cu(cudaMemcpy(dht, ht.data(), ht.size() * sizeof(float), cudaMemcpyHostToDevice), "fold");
     cu(cudaMemcpy(dhb, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice), "fold");
@@ -425,9 +795,6 @@ void fold(Drafter* d, const uint16_t* lm_f16, int n_rows) {
     float* dlm = dalloc<float>((size_t) chunk * C);
     float* dfw = dalloc<float>((size_t) R * chunk);
     float* dfb = dalloc<float>(chunk);
-    d->fold_w = dalloc<uint16_t>((size_t) R * n_rows);
-    d->fold_b = dalloc<uint16_t>(n_rows);
-    d->base = dalloc<float>((size_t) (kBlock - 1) * n_rows);
     const float one = 1.0f, zero = 0.0f;
     for (int r0 = 0; r0 < n_rows; r0 += chunk) {
         const int m = std::min(chunk, n_rows - r0);
@@ -478,20 +845,24 @@ void set_f_rnn(Drafter* d, const float* taps, int ld, int row) {
                d->eps, d->f_rnn, d->s);
 }
 
-void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows, int n_vocab,
-             int* out, int proposals) {
+static void propose_launches(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows,
+                             int n_vocab, int proposals, bool use_dev_pos) {
     const int C = d->C, T = kBlock;
-    // Initialize the residual stream [anchor_h; mask x 7], block positions, and anchor token in one kernel.
-    // Layer 0 reads d->res and overwrites d->x, so d->x does not need pre-filling.
-    init_block_kernel<<<dim3((unsigned) ((C + 255) / 256), (unsigned) T), 256, 0, d->s>>>(
-        anchor_h, d->mask, d->res, d->pos, d->toks, T, C, P, anchor);
+    if (use_dev_pos) {
+        cu(cudaMemcpyAsync(d->d_meta, d->h_meta, 2 * sizeof(int), cudaMemcpyHostToDevice, d->s), "meta");
+        init_block_at_kernel<<<dim3((unsigned) ((C + 255) / 256), (unsigned) T), 256, 0, d->s>>>(
+            d->anchor_buf, d->mask, d->res, d->pos, d->toks, T, C, d->d_meta);
+    } else {
+        init_block_kernel<<<dim3((unsigned) ((C + 255) / 256), (unsigned) T), 256, 0, d->s>>>(
+            anchor_h, d->mask, d->res, d->pos, d->toks, T, C, P, anchor);
+    }
     const size_t TC = (size_t) T * C;
     // pre-norm layers, the residual carried apart (res = x + res before each norm)
     for (size_t i = 0; i < d->L.size(); ++i) {
         DLayer& l = d->L[i];
         if (i > 0) k::add(d->x, d->res, TC, d->res, d->s);
         k::rms(d->res, l.in_norm, T, C, d->eps, d->h, d->s);
-        layer_attn(d, l, P, d->x);
+        layer_attn(d, l, P, d->x, use_dev_pos);
         k::add(d->x, d->res, TC, d->res, d->s);
         k::rms(d->res, l.post_norm, T, C, d->eps, d->h, d->s);
         layer_mlp(d, l, d->x);
@@ -502,14 +873,16 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
     k::to_f16(d->h + C, (size_t) proposals * C, (uint16_t*) d->x16, d->s);
     if (d->head_q8)
         k::q8_tile(d->head_q8, d->head_q8d, n_rows, C, (const uint16_t*) d->x16, proposals, d->base, n_rows, d->s);
+    else if (d->head_raw)
+        k::mv_blocks_rows(d->head_type, d->head_raw, n_rows, C, (const uint16_t*) d->x16, proposals, d->base, n_rows,
+                          d->s);
     else
         gemm_h(d, lm_f16, n_rows, C, d->x16, proposals, d->base, n_rows);
     const int shortlist_n = (n_vocab + 31) / 32;
     if (d->shortlist)
         draft_shortlist<<<dim3((n_vocab + 127) / 128, proposals), 128, 0, d->s>>>(
             d->base, n_rows, n_vocab, shortlist_n, d->shortlist);
-    // the Markov head, a token at a time (note: k::rnn_gates keeps state/latent in F32 whereas SGLang mtp.py
-    // rounds intermediate gate/tanh ops to BF16; fused argmax_gemv_f16 reads FP16 fold_w/fold_b + F32 base/latent)
+    // the Markov head, a token at a time
     cu(cudaMemsetAsync(d->state, 0, d->R * 4, d->s), "state");
     for (int t = 0; t < proposals; ++t) {
         k::rnn_inputs(d->state, d->w1, d->toks + t, d->h + (size_t) (t + 1) * C, d->f_rnn, d->R, C, d->rnn_in, d->s);
@@ -518,20 +891,58 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
         if (d->shortlist) {
             const int* ids = d->shortlist + t * shortlist_n;
             shortlist_gemv<<<(shortlist_n + 3) / 4, 128, 0, d->s>>>(ids, shortlist_n, d->fold_w, d->latent,
-                d->base + (size_t)t * n_rows, d->fold_b, d->R, d->shortlist_scores);
+                d->base + (size_t) t * n_rows, d->fold_b, d->R, d->shortlist_scores);
             k::argmax_sum(d->shortlist_scores, nullptr, nullptr, shortlist_n, d->toks + t + 1, d->s);
             shortlist_pick<<<1, 1, 0, d->s>>>(d->toks + t + 1, ids);
         } else {
             k::argmax_gemv_f16(d->fold_w, n_rows, d->latent, d->base + (size_t) t * n_rows, d->fold_b, d->R, n_vocab,
-                           d->toks + t + 1, d->s);
+                               d->toks + t + 1, d->s);
         }
     }
     cu(cudaMemcpyAsync(d->h_out, d->toks + 1, proposals * 4, cudaMemcpyDeviceToHost, d->s), "tokens");
+}
+
+void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows, int n_vocab,
+             int* out, int proposals) {
+    if (d->use_graph && proposals >= 1 && proposals < kBlock) {
+        Drafter::PGraph& G = d->pgraph[proposals];
+        cu(cudaMemcpyAsync(d->anchor_buf, anchor_h, (size_t) d->C * 4, cudaMemcpyDeviceToDevice, d->s), "anchor");
+        d->h_meta[0] = P;
+        d->h_meta[1] = anchor;
+        const bool same = G.exec && G.lm_f16 == lm_f16 && G.n_rows == n_rows && G.n_vocab == n_vocab;
+        if (same) {
+            cu(cudaGraphLaunch(G.exec, d->s), "propose graph");
+        } else if (G.calls == 0) {
+            // Warm up cuBLAS plans/workspaces on first call before graph capture
+            propose_launches(d, anchor, anchor_h, P, lm_f16, n_rows, n_vocab, proposals, true);
+            G.calls = 1;
+        } else {
+            if (G.exec) cudaGraphExecDestroy(G.exec), G.exec = nullptr;
+            if (G.graph) cudaGraphDestroy(G.graph), G.graph = nullptr;
+            cudaError_t ce = cudaStreamBeginCapture(d->s, cudaStreamCaptureModeRelaxed);
+            if (ce == cudaSuccess) {
+                propose_launches(d, anchor, anchor_h, P, lm_f16, n_rows, n_vocab, proposals, true);
+                ce = cudaStreamEndCapture(d->s, &G.graph);
+            }
+            if (ce == cudaSuccess && G.graph && cudaGraphInstantiate(&G.exec, G.graph, 0) == cudaSuccess) {
+                G.lm_f16 = lm_f16, G.n_rows = n_rows, G.n_vocab = n_vocab;
+                cu(cudaGraphLaunch(G.exec, d->s), "propose graph");
+            } else {
+                // Fallback gracefully if graph capture isn't supported on this driver/config
+                if (G.graph) cudaGraphDestroy(G.graph), G.graph = nullptr;
+                d->use_graph = false;
+                propose_launches(d, anchor, anchor_h, P, lm_f16, n_rows, n_vocab, proposals, false);
+            }
+        }
+    } else {
+        propose_launches(d, anchor, anchor_h, P, lm_f16, n_rows, n_vocab, proposals, false);
+    }
     cu(cudaStreamSynchronize(d->s), "propose");
     std::memcpy(out, d->h_out, proposals * sizeof(int));
 }
 
 size_t bytes(const Drafter* d) { return d->vram; }
 void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d) { d->head_q8 = q8, d->head_q8d = q8d; }
+void set_head_raw(Drafter* d, int type, const uint8_t* raw) { d->head_type = type, d->head_raw = raw; }
 
 }  // namespace ik2::draft

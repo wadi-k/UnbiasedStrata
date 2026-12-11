@@ -1,6 +1,6 @@
 # Native Inkling 2 engine from Project Maya. The host expert kernels use x86 intrinsics.
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
-  message(FATAL_ERROR "strata-ik2 requires Linux x86-64")
+if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32) OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+  message(FATAL_ERROR "strata-ik2 requires Linux or Windows x86-64")
 endif()
 
 set(ik2_archs)
@@ -32,7 +32,11 @@ target_link_libraries(strata-ik2 PRIVATE ik2_kernels CUDA::cublas Threads::Threa
 find_package(OpenMP QUIET COMPONENTS CXX)
 if(OpenMP_CXX_FOUND)
   target_sources(strata-ik2 PRIVATE ik2_cpu_deep.cpp)
-  set_source_files_properties(ik2_cpu_deep.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+  if(MSVC)
+    set_source_files_properties(ik2_cpu_deep.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  else()
+    set_source_files_properties(ik2_cpu_deep.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+  endif()
   target_compile_definitions(strata-ik2 PRIVATE IK2_HOST_AVX2=1)
   target_link_libraries(strata-ik2 PRIVATE OpenMP::OpenMP_CXX)
 endif()

@@ -94,6 +94,11 @@ void attn_flash_fp8(const uint16_t* q16, int q_ld, const uint8_t* kc, const uint
                     int D, int Tq, int qpos0, float qk_scale, float v_inv_scale, const float* bias, int extent,
                     int window, const float* sink, float* out, int o_ld, float* scratch, size_t scratch_floats,
                     int n_split, cudaStream_t s);
+/// attn_flash_f16 over a per-head symmetric INT8 cache (int8_t values + FP16 per-head max-abs scales kcs/vcs [kv_cap][KV]).
+void attn_flash_int8(const uint16_t* q16, int q_ld, const int8_t* kc, const uint16_t* kcs, const int8_t* vc,
+                     const uint16_t* vcs, int kv_cap, int H, int KV, int D, int Tq, int qpos0, float qk_scale,
+                     const float* bias, int extent, int window, const float* sink, float* out, int o_ld, float* scratch,
+                     size_t scratch_floats, int n_split, cudaStream_t s);
 /// ---- a 4-bit K / V cache (IK2_KV=q4; the idea and the 576-byte row are PolyStrata's `--kv q4_0`).
 /// A head's 128 values are four blocks of 32: four FP16 block scales, then 64 bytes of codes - value i's nibble in
 /// byte i / 2, the low one for an even i - and value = (code - 8) * its block's scale.  72 bytes a head (kKvQ4Head),
@@ -321,18 +326,32 @@ void prep_qkv_r_fp8(float* q, const float* q_clip, const float* k_in, uint8_t* k
                     float* r, const float* r_clip, int T, int H, int KV, int D, int d_rel, float qk_clip,
                     float rel_clip, float eps, const int* pos, float alpha, float n_floor, int pos0, int kv_cap,
                     float k_scale, float v_scale, cudaStream_t s);
+void prep_qkv_r_int8(float* q, const float* q_clip, const float* k_in, int8_t* kc, uint16_t* kcs, const float* v_in,
+                     int8_t* vc, uint16_t* vcs, float* r, const float* r_clip, int T, int H, int KV, int D, int d_rel,
+                     float qk_clip, float rel_clip, float eps, const int* pos, float alpha, float n_floor, int pos0,
+                     int kv_cap, cudaStream_t s);
 void attn_multi_fp8(const float* q, const float* r, const float* sink, const uint8_t* kc, const uint8_t* vc,
                     int kv_cap, int nq, int H, int Hkv, int k0, int nk, int qpos0, float qk_scale,
                     float v_inv_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
                     float* out, cudaStream_t s);
+void attn_multi_int8(const float* q, const float* r, const float* sink, const int8_t* kc, const uint16_t* kcs,
+                     const int8_t* vc, const uint16_t* vcs, int kv_cap, int nq, int H, int Hkv, int k0, int nk,
+                     int qpos0, float qk_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
+                     float* out, cudaStream_t s);
 void attn_decode_fp8(const float* q, const float* r, const float* sink, const uint8_t* kc, const uint8_t* vc,
                      int kv_cap, int H, int Hkv, int D, int k0, int nk, int qpos, float qk_scale,
                      float v_inv_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
                      float* out, cudaStream_t s);
+void attn_decode_int8(const float* q, const float* r, const float* sink, const int8_t* kc, const uint16_t* kcs,
+                      const int8_t* vc, const uint16_t* vcs, int kv_cap, int H, int Hkv, int D, int k0, int nk,
+                      int qpos, float qk_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
+                      float* out, cudaStream_t s);
 /// Unwrap nk KV rows starting at k0 from FP8 ring buffer into contiguous FP16 [nk, KD] scaled by k_inv_scale / v_inv_scale.
 void unpack_kv_fp8_to_f16(const uint8_t* kc, const uint8_t* vc, int kv_cap, int k0, int nk, int KD,
                           float k_inv_scale, float v_inv_scale, uint16_t* k_out16, uint16_t* v_out16,
                           cudaStream_t s);
+void unpack_kv_int8_to_f16(const int8_t* kc, const uint16_t* kcs, const int8_t* vc, const uint16_t* vcs, int kv_cap,
+                           int k0, int nk, int KD, uint16_t* k_out16, uint16_t* v_out16, cudaStream_t s);
 
 // ---- the resident token path: every expert in VRAM (found on the device), the position read on the device, so a
 // token needs nothing from the host between its embedding and its logits and its launches replay as one CUDA graph
@@ -361,12 +380,16 @@ struct MvAlt {
 };
 void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
              cudaStream_t s);
+void f16_tile(const uint16_t* W, int N, int K, const uint16_t* x, int T, float* y, int ldy, cudaStream_t s);
+void mv_blocks_rows(int type, const uint8_t* W, int N, int K, const uint16_t* x16, int T, float* y, int ldy,
+                    cudaStream_t s);
 void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* x, float* y, const MvConv& c0,
                  const MvConv& c1, cudaStream_t s, const MvAlt& a0 = MvAlt{}, const MvAlt& a1 = MvAlt{});
 void decode_q8p_f16(const int8_t* q, const uint16_t* d, size_t n, uint16_t* out, cudaStream_t s);
-/// y [N] = W [N][K] . x [K] for a small dense matrix kept in FP16 (the sinks, a full layer's dynamic taps, the
-/// router): F32 sums, a warp a row.
+/// y [N] = W [N][K] . x [K] for a dense matrix kept in FP16: F32 sums, vectorized uint4/float4 loads, a warp a row.
 void mv_f16(const uint16_t* W, int N, int K, const float* x, float* y, cudaStream_t s);
+void mv_f16_conv(const uint16_t* W, int N, int K, const float* x, float* y, const MvConv& c0, const MvConv& c1,
+                 cudaStream_t s, const MvAlt& a0 = MvAlt{}, const MvAlt& a1 = MvAlt{});
 /// The routed slots' tables from the router's picks, all on the device.  top, w [S]: route()'s; tab [E]: where each
 /// expert's blocks are (gate | up | down); sg_t, su_t, sd_t [E]: the experts' scales (null: 1).  Slot i (token
 /// i / K): blob[i] = tab[top[i]], tok[i], inv[i] = i, sg[i], su[i], wt[i] = w[i] * down's scale - what
@@ -394,6 +417,12 @@ void prep_qkv_r_fp8_at(float* q, const float* q_clip, const float* k_in, uint8_t
                        float k_scale, float v_scale, uint16_t* q16, cudaStream_t s,
                        const uint16_t* sink_w = nullptr, const float* sink_x = nullptr, int sink_k = 0,
                        float* sink_y = nullptr);
+void prep_qkv_r_int8_at(float* q, const float* q_clip, const float* k_in, int8_t* kc, uint16_t* kcs, const float* v_in,
+                        int8_t* vc, uint16_t* vcs, float* r, const float* r_clip, int H, int KV, int D, int d_rel,
+                        float qk_clip, float rel_clip, float eps, const int* pos, bool log_scale, float alpha,
+                        float n_floor, int kv_cap, uint16_t* q16, cudaStream_t s,
+                        const uint16_t* sink_w = nullptr, const float* sink_x = nullptr, int sink_k = 0,
+                        float* sink_y = nullptr);
 /// attn_decode_f16 / _fp8 of the token at position *pos (device): the keys it may see follow from the position and
 /// the window (1 << 30: every one), split P ways whatever their number (P fixed, so the launches do not change from
 /// a token to the next).  scratch: H x P x 130 floats.
@@ -404,6 +433,10 @@ void attn_decode_fp8_at(const float* q, const float* r, const float* sink, const
                         int kv_cap, int H, int Hkv, const int* pos, int P, float qk_scale, float v_inv_scale,
                         const float* proj, int d_rel, int extent, int window, float* scratch, float* out,
                         cudaStream_t s);
+void attn_decode_int8_at(const float* q, const float* r, const float* sink, const int8_t* kc, const uint16_t* kcs,
+                         const int8_t* vc, const uint16_t* vcs, int kv_cap, int H, int Hkv, const int* pos, int P,
+                         float qk_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
+                         float* out, cudaStream_t s);
 
 /// One token's attention on the tensor cores - for long contexts, where the scalar attn_decode is bound by its
 /// arithmetic; this one reads at the memory's speed, an FP8 cache too.  q16 [H][128]: the clipped q in FP16;
@@ -423,6 +456,10 @@ void attn_decode_mma_fp8(const uint16_t* q16, const float* r, const float* sink,
                          int kv_cap, int H, int Hkv, const int* pos, int qpos, int n_split, float qk_scale,
                          float v_inv_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
                          float* out, const float* gate, uint16_t* out16, cudaStream_t s);
+void attn_decode_mma_int8(const uint16_t* q16, const float* r, const float* sink, const int8_t* kc, const uint16_t* kcs,
+                          const int8_t* vc, const uint16_t* vcs, int kv_cap, int H, int Hkv, const int* pos, int qpos,
+                          int n_split, float qk_scale, const float* proj, int d_rel, int extent, int window,
+                          float* scratch, float* out, const float* gate, uint16_t* out16, cudaStream_t s);
 
 // ---- speculative decoding: the draft model's (Inkling 2's DSpark drafter, mtp.safetensors) and the rollback's
 
@@ -446,6 +483,14 @@ void draft_attn(const float* q, const float* kc, const float* vc, int k_lo, int 
 void draft_attn_f16(const float* q, const uint16_t* kc, const uint16_t* vc, int k_lo, int k_hi, const float* kb,
                     const float* vb, int nq, int H, int Hkv, float scale, float* scratch, float* out, cudaStream_t s,
                     int cap);
+/// Device-position variants of draft_attn for CUDA graph capture: k_hi = *pos_ptr, k_lo = max(0, k_hi - window),
+/// fixed split count S (scratch: H x nq x S x 130 floats).
+void draft_attn_at(const float* q, const float* kc, const float* vc, const int* pos_ptr, int window, const float* kb,
+                   const float* vb, int nq, int H, int Hkv, int S, float scale, float* scratch, float* out,
+                   cudaStream_t s, int cap = 0);
+void draft_attn_f16_at(const float* q, const uint16_t* kc, const uint16_t* vc, const int* pos_ptr, int window,
+                       const float* kb, const float* vb, int nq, int H, int Hkv, int S, float scale, float* scratch,
+                       float* out, cudaStream_t s, int cap);
 /// out [T][F] BF16 = silu(gu[t][f]) * gu[t][F + f] (gu [T][2 F] F32: gate's then up's).
 void silu_mul_bf16(const float* gu, int T, int F, uint16_t* out, cudaStream_t s);
 /// The Markov head's input [state (R); emb[prev] (R, BF16 table); hidden (C); f (C)] as BF16 into out [2 R + 2 C].
@@ -496,6 +541,11 @@ void attn_block_fp8(const uint16_t* q16, const float* r, int r_ld, const float* 
                     const uint8_t* vc, int kv_cap, int H, int Hkv, const int* pos, int T, int n_split, float qk_scale,
                     float v_inv_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
                     float* out, const float* gate, int gate_ld, uint16_t* out16, cudaStream_t s);
+void attn_block_int8(const uint16_t* q16, const float* r, int r_ld, const float* sink, const int8_t* kc,
+                     const uint16_t* kcs, const int8_t* vc, const uint16_t* vcs, int kv_cap, int H, int Hkv,
+                     const int* pos, int T, int n_split, float qk_scale, const float* proj, int d_rel, int extent,
+                     int window, float* scratch, float* out, const float* gate, int gate_ld, uint16_t* out16,
+                     cudaStream_t s);
 size_t attn_block_scratch(int H, int T, int n_split);
 /// conv4_res for T tokens with row strides (x, res, y); with rec_old [3][C] and rec_x [T][C] given, the history
 /// before and the inputs kept for rollback_block.
@@ -541,6 +591,11 @@ void prep_qkv_r_f16_block(float* q, int q_ld, const float* q_clip, const float* 
                           float qk_clip, float rel_clip, float eps, const int* pos, bool log_scale, float alpha,
                           float n_floor, int kv_cap, uint16_t* q16, cudaStream_t s, const uint16_t* sink_w,
                           const float* sink_x, int sink_k, float* sink_y);
+void prep_qkv_r_int8_block(float* q, int q_ld, const float* q_clip, const float* k_in, int8_t* kc, uint16_t* kcs,
+                           const float* v_in, int8_t* vc, uint16_t* vcs, float* r, int r_ld, const float* r_clip, int T,
+                           int H, int KV, int D, int d_rel, float qk_clip, float rel_clip, float eps, const int* pos,
+                           bool log_scale, float alpha, float n_floor, int kv_cap, uint16_t* q16, cudaStream_t s,
+                           const uint16_t* sink_w, const float* sink_x, int sink_k, float* sink_y);
 /// route() for a window, a block a token (the same picks and weights to the bit).
 void route_rows(const float* logits, const float* bias, int T, int E, int K, float scale, int* top, float* w,
                 cudaStream_t s);
