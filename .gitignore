@@ -70,5 +70,9 @@ build-vision-cuda12.bat
 # local Windows HIP packaging output
 dist-hip/
 
+# local Windows build helper scripts
+/configure.bat
+/build_target.bat
+
 # macOS Finder metadata
 .DS_Store

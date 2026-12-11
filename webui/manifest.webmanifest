@@ -1,0 +1,1 @@
+{"name":"llama-ui","short_name":"llama-ui","description":"Local AI chat interface powered by llama.cpp","start_url":"./","display":"standalone","background_color":"white","theme_color":"white","lang":"en","scope":"./","icons":[{"sizes":"any","src":"favicon.svg","type":"image/svg+xml"}]}
