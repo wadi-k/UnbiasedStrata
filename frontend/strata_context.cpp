@@ -14,6 +14,7 @@
 #include "picture_cache.hpp"
 
 #include "server-common.h"
+#include "server-chat.h"
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-schema.h"
@@ -41,7 +42,14 @@
 #include <thread>
 #include <deque>
 #include <map>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 
 using strata_frontend::Engine;
 using strata_frontend::EngineLine;
@@ -55,6 +63,14 @@ std::string hy4_effort(const std::string & effort) {
     return "high";
 }
 
+// Qwen4's template strictly accepts ('xhigh', 'high', 'low', 'off') and raises on 'medium' or conflicting enable_thinking.
+std::string qwen4_effort(const std::string & effort) {
+    if (effort == "none" || effort == "off" || effort == "minimal" || effort == "disabled" || effort == "false") return "off";
+    if (effort == "low") return "low";
+    if (effort == "xhigh" || effort == "max" || effort == "maximum") return "xhigh";
+    return "high";
+}
+
 // how long update_slots() waits for an engine line before returning to the queue (which then sees cancels)
 constexpr int ENGINE_POLL_MS = 20;
 
@@ -62,13 +78,24 @@ constexpr int ENGINE_POLL_MS = 20;
 // REGINA-112: every request without max_tokens got a 500 until the front end counted it)
 constexpr int ENGINE_CONTEXT_RESERVE = 8;
 
-// mirrors server_slot in server-context.cpp, for the one slot the engine is
+// mirrors server_slot in server-context.cpp, one per concurrent engine slot (1 in solo mode, up to batch_slots in --batch mode)
 struct Slot {
+    enum Mode { IDLE, SOLO, PROMOTING_TO_BATCH, ADMITTING, BATCH_DECODING };
+    Mode mode = IDLE;
+    int  engine_slot = 0;
+
     std::unique_ptr<server_task> task;
 
-    bool started    = false; // GEN written
-    bool cancelled  = false; // the client went away: STOP sent, output is drained, no final result
-    bool stop_sent  = false; // STOP sent for our own reason (stop string, limit); the final result is still sent
+    bool started    = false; // GEN or BGEN written
+    bool cancelled  = false; // the client went away: STOP/BSTOP sent, output is drained, no final result
+    bool stop_sent  = false; // STOP or BSTOP sent for our own reason (stop string, limit); the final result is still sent
+    bool is_promoted = false; // SOLO request promoted to BGEN mid-generation
+    bool done_seen  = false; // ADMITTING: DONE arrived, waiting for BADM
+    EngineLine done_line;
+    long long sent_prompt_n = 0; // number of token IDs sent in the latest GEN/BGEN command
+
+    std::vector<int32_t> prompt_ids;          // original prompt IDs (kept in SOLO for seamless batch promotion)
+    llama_tokens         all_generated_tokens; // all generated token IDs (kept in SOLO for seamless batch promotion)
 
     std::string  generated_text;
     llama_tokens generated_tokens;
@@ -83,14 +110,28 @@ struct Slot {
 
     int32_t n_predict = -1;
 
-    std::string images_path; // the request's picture rows for GENI (step 8); unlinked when the slot is released
+    std::string images_path; // the request's picture rows for GENI/BGENI (step 8); unlinked when the slot is released
     std::vector<uint64_t> image_keys; // one per picture, for img_keys= on the GENI line (0: none)
+
+    // the live prefill line on the terminal (live_prefill_update): the last PP's position and engine time
+    long long live_pp_done = 0;
+    double    live_pp_ms   = 0;
+
+    // the live decode line on the terminal (live_decode_update)
+    std::chrono::steady_clock::time_point live_t0;     // the first generated token's arrival
+    std::chrono::steady_clock::time_point live_t_mark; // the last update's time
+    uint64_t live_n_mark    = 0;                       // n_gen at the last update
+    bool     live_line_open = false;                   // a line is showing and has not been cleared
 
     bool active() const { return task != nullptr; }
 
     void release() {
         if (!images_path.empty()) {
+#ifdef _WIN32
+            _unlink(images_path.c_str());
+#else
             ::unlink(images_path.c_str());
+#endif
         }
         *this = Slot{};
     }
@@ -172,7 +213,7 @@ server_http_context::handler_t ex_wrapper(server_http_context::handler_t func) {
 }
 
 std::string file_stem(const std::string & path) {
-    const size_t slash = path.find_last_of('/');
+    const size_t slash = path.find_last_of("\\/");
     std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
     const size_t dot = name.rfind(".gguf");
     if (dot != std::string::npos) {
@@ -225,6 +266,7 @@ struct strata_context_impl {
     strata_frontend::Literals literals;
 
     bool                         inkling_chat = false;
+    bool                         qwen4_efforts = false;
     server_chat_params           chat_params;
     std::map<std::string, bool>  chat_caps;
     std::vector<llama_logit_bias> logit_bias_eog; // empty: the engine applies logit bias itself
@@ -242,16 +284,63 @@ struct strata_context_impl {
     bool                     engine_is_hy4 = false;
     bool                     engine_is_ik2 = false;
     bool                     engine_is_inkling_metal = false;
+    bool                     engine_is_inkling = false;
+    bool                     engine_slot_read = false;
 
     long long                n_ctx = 0;
+    int                      n_batch_slots = 0; // > 1 when the engine was started with --batch N
     std::atomic<bool>        stopping{false};
     std::atomic<bool>        engine_dead{false};
 
-    Slot slot;
+    std::vector<Slot>        slots{1}; // sized to std::max(1, n_batch_slots) once READY
+    int                      ctl_slot = -1; // slot index currently owning GEN/BGEN control channel, or -1 if free
+
+    int active_count() const {
+        int n = 0;
+        for (const auto & s : slots) if (s.active()) ++n;
+        return n;
+    }
+
+    bool any_active() const {
+        for (const auto & s : slots) if (s.active()) return true;
+        return false;
+    }
+
+    int find_free_slot() const {
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (!slots[i].active()) return (int) i;
+        }
+        return -1;
+    }
+
+    int find_slot_by_task(int task_id) const {
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].active() && slots[i].task->id == task_id) return (int) i;
+        }
+        return -1;
+    }
+
+    void maybe_promote_solo() {
+        if (n_batch_slots < 2 || ctl_slot < 0) return;
+        Slot & s = slots[(size_t) ctl_slot];
+        if (s.mode == Slot::SOLO && !s.cancelled && !s.stop_sent && s.stats.n_gen > 0 && s.images_path.empty() &&
+            queue_tasks.queue_tasks_deferred_size() > 0 && find_free_slot() >= 0) {
+            SRV_INF("task %d: promoting solo request to batch slot %d (queued=%zu)\n",
+                    s.task->id, ctl_slot, queue_tasks.queue_tasks_deferred_size());
+            s.mode = Slot::PROMOTING_TO_BATCH;
+            engine.stop();
+        }
+    }
+
+    void maybe_pop_deferred() {
+        if (ctl_slot < 0 && find_free_slot() >= 0 && queue_tasks.queue_tasks_deferred_size() > 0) {
+            queue_tasks.pop_deferred_task(-1);
+        }
+    }
 
     const char * engine_name() const {
         if (engine_is_hy4) return "strata-hy4";
-        if (engine_is_inkling_metal) return "strata-inkling";
+        if (engine_is_inkling_metal || engine_is_inkling) return "strata-inkling";
         if (engine_is_ik2) return "strata-ik2";
         return engine_is_poly ? "strata-poly" : "strata";
     }
@@ -277,19 +366,37 @@ struct strata_context_impl {
     bool process_new_task(server_task && task, bool is_yielding) {
         (void) is_yielding; // never yields: the engine is not driven from this process
         switch (task.type) {
-            case SERVER_TASK_TYPE_COMPLETION:
-                if (slot.active()) {
+            case SERVER_TASK_TYPE_COMPLETION: {
+                if (n_batch_slots < 2) {
+                    if (slots[0].active()) {
+                        queue_tasks.defer(std::move(task));
+                        return true;
+                    }
+                    launch(0, std::move(task), /* use_batch */ false);
+                    return true;
+                }
+                if (ctl_slot >= 0) {
+                    queue_tasks.defer(std::move(task));
+                    maybe_promote_solo();
+                    return true;
+                }
+                const int idx = find_free_slot();
+                if (idx < 0) {
                     queue_tasks.defer(std::move(task));
                     return true;
                 }
-                launch(std::move(task));
+                const bool use_batch = engine_slot_read || (active_count() > 0) || (queue_tasks.queue_tasks_deferred_size() > 0);
+                launch(idx, std::move(task), use_batch);
                 return true;
+            }
 
-            case SERVER_TASK_TYPE_CANCEL:
-                if (slot.active() && slot.task->id == task.id_target) {
-                    cancel_current();
+            case SERVER_TASK_TYPE_CANCEL: {
+                const int idx = find_slot_by_task(task.id_target);
+                if (idx >= 0) {
+                    cancel_slot(idx);
                 }
                 return true;
+            }
 
             case SERVER_TASK_TYPE_NEXT_RESPONSE:
                 return true;
@@ -297,7 +404,7 @@ struct strata_context_impl {
             case SERVER_TASK_TYPE_METRICS: {
                 auto res = std::make_unique<server_task_result_metrics>();
                 res->id = task.id;
-                res->n_processing_slots = slot.active() ? 1 : 0;
+                res->n_processing_slots = active_count();
                 res->n_tasks_deferred   = (int) queue_tasks.queue_tasks_deferred_size();
                 res->metrics            = metrics;
                 queue_results.send(std::move(res));
@@ -312,23 +419,26 @@ struct strata_context_impl {
 
     // mirrors update_slots in server-context.cpp: called by the queue after each round of tasks
     void update_slots() {
-        if (!slot.active()) {
+        if (!any_active()) {
             if (worker && Engine::now_ms() - swap_last_ms.load() >= (int64_t) swap_idle_s * 1000) {
                 swap_down("no picture for " + std::to_string(swap_idle_s) + " s");
             }
+            maybe_pop_deferred();
             return;
         }
-        // keep the loop coming back while a request runs
+        maybe_promote_solo();
+        maybe_pop_deferred();
+        // keep the loop coming back while any request runs
         {
             server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
             task.id = queue_tasks.get_new_id();
             queue_tasks.post(std::move(task));
         }
 
-        // read what the engine has, for a bounded time, so a cancel posted meanwhile is seen within ENGINE_POLL_MS
+        // read what the engine has, for a bounded time, so a cancel or new concurrent request posted meanwhile is seen within ENGINE_POLL_MS
         const int64_t until = Engine::now_ms() + ENGINE_POLL_MS;
         EngineLine line;
-        while (slot.active()) {
+        while (any_active()) {
             const int left = (int) (until - Engine::now_ms());
             if (!engine.next_line(line, std::max(left, 0))) {
                 break; // nothing more right now
@@ -343,29 +453,31 @@ struct strata_context_impl {
     // ---- one request --------------------------------------------------------------------------------------------
 
     // mirrors launch_slot_with_task
-    void launch(server_task && task) {
-        slot.release();
-        slot.task = std::make_unique<server_task>(std::move(task));
-        const server_task & t = *slot.task;
+    void launch(int idx, server_task && task, bool use_batch) {
+        Slot & s = slots[(size_t) idx];
+        s.release();
+        s.task = std::make_unique<server_task>(std::move(task));
+        s.engine_slot = idx;
+        const server_task & t = *s.task;
 
         if (!engine.alive()) {
             send_error(t, "the engine is not running", ERROR_TYPE_UNAVAILABLE);
-            slot.release();
+            s.release();
             return;
         }
 
         const int32_t n_prompt = t.n_tokens();
         if (n_prompt == 0) {
             send_error(t, "the prompt is empty", ERROR_TYPE_INVALID_REQUEST);
-            slot.release();
+            s.release();
             return;
         }
         std::vector<int32_t> ids;
         if (t.tokens.has_mtmd) {
             std::string ierr;
-            if (!encode_pictures(t, ids, ierr)) {
+            if (!encode_pictures(s, t, ids, ierr)) {
                 send_error(t, ierr, ERROR_TYPE_SERVER);
-                slot.release();
+                s.release();
                 return;
             }
         } else {
@@ -377,16 +489,16 @@ struct strata_context_impl {
         if (room <= 0) {
             send_error(t, string_format("the request exceeds the available context size: %d prompt tokens, context %lld (%d kept back)",
                                         n_prompt, n_ctx, reserve), ERROR_TYPE_EXCEED_CONTEXT_SIZE);
-            slot.release();
+            s.release();
             return;
         }
         // n_predict: -1 and anything past the context become what is left, as llama-server does
-        slot.n_predict = t.params.n_predict;
-        if (slot.n_predict < 0 || slot.n_predict > room) {
-            if (slot.n_predict > room) {
-                SRV_WRN("n_predict %d exceeds the room left in the context, lowered to %lld\n", slot.n_predict, room);
+        s.n_predict = t.params.n_predict;
+        if (s.n_predict < 0 || s.n_predict > room) {
+            if (s.n_predict > room) {
+                SRV_WRN("n_predict %d exceeds the room left in the context, lowered to %lld\n", s.n_predict, room);
             }
-            slot.n_predict = (int32_t) room;
+            s.n_predict = (int32_t) room;
         }
         if (!t.params.sampling.grammar.grammar.empty()) {
             // the engine samples inside its own process and exposes no logits: a grammar (tools, json_schema,
@@ -395,36 +507,50 @@ struct strata_context_impl {
                     t.id, t.params.sampling.grammar.grammar.size());
         }
 
-        const std::string header = gen_header(t, slot.n_predict, slot.images_path, slot.image_keys);
+        if (!use_batch && n_batch_slots >= 2 && s.images_path.empty()) {
+            s.prompt_ids = ids;
+        }
+        const std::string header = gen_header(t, s.n_predict, s.images_path, s.image_keys, use_batch ? idx : -1);
         if (!engine.send_request(header, ids)) {
             send_error(t, "the engine is not running", ERROR_TYPE_UNAVAILABLE);
-            slot.release();
+            s.release();
             return;
         }
-        slot.started = true;
-        slot.stats.update_prompt_start();
-        SRV_INF("task %d: %s prompt=%d n_predict=%d\n", t.id, header.c_str(), n_prompt, slot.n_predict);
+        s.started = true;
+        s.mode = use_batch ? Slot::ADMITTING : Slot::SOLO;
+        s.sent_prompt_n = (long long) ids.size();
+        ctl_slot = idx;
+        s.stats.update_prompt_start();
+        SRV_INF("task %d (slot %d): %s prompt=%d n_predict=%d\n", t.id, idx, header.c_str(), n_prompt, s.n_predict);
 
         if (t.params.stream) {
             // the HTTP side sends the 200 and the stream headers on this, before the first token
-            send_partial_response(completion_token_output{}, /* is_progress */ false, /* is_begin */ true);
+            send_partial_response(s, completion_token_output{}, /* is_progress */ false, /* is_begin */ true);
         }
     }
 
-    // `GEN <max_new> key=value...` from the request's sampling parameters. Absent keys mean greedy to the engine
-    // (generate.cpp: "Absent = greedy"), so temperature <= 0 sends none of them.
+    // `GEN <max_new> key=value...` or `BGEN <slot> <max_new> key=value...` from the request's sampling parameters.
     std::string gen_header(const server_task & t, int32_t max_new, const std::string & images_path = std::string(),
-                           const std::vector<uint64_t> & image_keys = {}) const {
+                           const std::vector<uint64_t> & image_keys = {}, int batch_slot = -1) const {
         const auto & s = t.params.sampling;
-        std::string h = (images_path.empty() ? "GEN " : "GENI ") + std::to_string(max_new);
+        std::string h;
+        if (batch_slot >= 0) {
+            h = (images_path.empty() ? "BGEN " : "BGENI ") + std::to_string(batch_slot) + " " + std::to_string(max_new);
+            if (engine_slot_read && images_path.empty()) {
+                h += " slot_read=1";
+            }
+        } else {
+            h = (images_path.empty() ? "GEN " : "GENI ") + std::to_string(max_new);
+        }
         char b[128];
         if (s.temp > 0.0f) {
             std::snprintf(b, sizeof b, " temperature=%g", (double) s.temp); h += b;
             if (s.top_p > 0.0f && s.top_p < 1.0f) { std::snprintf(b, sizeof b, " top_p=%g", (double) s.top_p); h += b; }
             // Hy4 supports the whole vocabulary. Inkling bounds sampling to its candidate buffer.
             int32_t top_k = std::max<int32_t>(0, s.top_k);
-            if (engine_is_inkling_metal && top_k == 0) top_k = 128;
-            if (!engine_is_hy4 && !engine_is_ik2 && !engine_is_inkling_metal) top_k = top_k == 0 ? 64 : std::min<int32_t>(top_k, 64);
+            if ((engine_is_inkling_metal || engine_is_inkling) && top_k == 0) top_k = 128;
+            if ((engine_is_inkling_metal || engine_is_inkling) && top_k > 128) top_k = 128;
+            if (!engine_is_hy4 && !engine_is_ik2 && !engine_is_inkling_metal && !engine_is_inkling) top_k = top_k == 0 ? 64 : std::min<int32_t>(top_k, 64);
             std::snprintf(b, sizeof b, " top_k=%d", top_k); h += b;
             if (s.min_p > 0.0f) { std::snprintf(b, sizeof b, " min_p=%g", (double) s.min_p); h += b; }
             if (s.seed != LLAMA_DEFAULT_SEED) { std::snprintf(b, sizeof b, " seed=%u", s.seed); h += b; }
@@ -436,7 +562,7 @@ struct strata_context_impl {
                           (double) s.penalty_repeat, (double) s.penalty_freq, (double) s.penalty_present);
             h += b;
         }
-        if (!s.logit_bias.empty() && !engine_is_poly && !engine_is_hy4) {
+        if (!s.logit_bias.empty() && !engine_is_poly && !engine_is_hy4 && !engine_is_inkling && !engine_is_inkling_metal) {
             std::string lb = " logit_bias=";
             for (size_t i = 0; i < s.logit_bias.size(); ++i) {
                 if (i) lb += ',';
@@ -568,16 +694,16 @@ struct strata_context_impl {
 
     // Encodes the request's pictures (the media chunks of its tokens) into one file of strata-vision records and
     // writes the ids the engine reads: the text tokens as they are, a run of image_pad per picture, one per row.
-    bool encode_pictures(const server_task & t, std::vector<int32_t> & ids, std::string & err) {
+    bool encode_pictures(Slot & s, const server_task & t, std::vector<int32_t> & ids, std::string & err) {
         if (mctx == nullptr) {
             err = "images need the server started with --mmproj";
             return false;
         }
-        std::FILE * f = open_pictures_file(err);
+        std::FILE * f = open_pictures_file(s, err);
         if (f == nullptr) {
             return false;
         }
-        const bool filled = fill_pictures(t, f, ids, err);
+        const bool filled = fill_pictures(s, t, f, ids, err);
         const bool closed = std::fclose(f) == 0;
         if (!filled) {
             return false;
@@ -590,31 +716,57 @@ struct strata_context_impl {
             err = "a prompt cannot end in a picture";
             return false;
         }
+        if (s.image_keys.empty() && !s.images_path.empty()) {
+            // Text-only prompt on a vision-enabled server: drop the empty temp file so it uses GEN/BGEN
+            // and supports seamless solo->batch promotion.
+#ifdef _WIN32
+            _unlink(s.images_path.c_str());
+#else
+            ::unlink(s.images_path.c_str());
+#endif
+            s.images_path.clear();
+        }
         return true;
     }
 
-    // the request's pictures file (slot.images_path, unlinked when the slot is released)
-    std::FILE * open_pictures_file(std::string & err) {
+    // the request's pictures file (s.images_path, unlinked when the slot is released)
+    std::FILE * open_pictures_file(Slot & s, std::string & err) {
+#ifdef _WIN32
+        char temp_path[MAX_PATH];
+        char temp_file[MAX_PATH];
+        if (GetTempPathA(MAX_PATH, temp_path) == 0 ||
+            GetTempFileNameA(temp_path, "ustr", 0, temp_file) == 0) {
+            err = "cannot create the pictures file";
+            return nullptr;
+        }
+        s.images_path = temp_file;
+        std::FILE * f = std::fopen(temp_file, "wb");
+        if (f == nullptr) {
+            err = "cannot open the pictures file";
+        }
+        return f;
+#else
         char name[] = "/tmp/unbiased-strata-pictures-XXXXXX";
         const int fd = ::mkstemp(name);
         if (fd < 0) {
             err = "cannot create the pictures file";
             return nullptr;
         }
-        slot.images_path = name;
+        s.images_path = name;
         std::FILE * f = ::fdopen(fd, "wb");
         if (f == nullptr) {
             ::close(fd);
             err = "cannot open the pictures file";
         }
         return f;
+#endif
     }
 
-    // the ids with every picture's rows written to `f` and image_pad in their place; slot.image_keys for the GENI line
-    bool fill_pictures(const server_task & t, std::FILE * f, std::vector<int32_t> & ids, std::string & err) {
+    // the ids with every picture's rows written to `f` and image_pad in their place; s.image_keys for the GENI line
+    bool fill_pictures(Slot & s, const server_task & t, std::FILE * f, std::vector<int32_t> & ids, std::string & err) {
         const size_t n = t.tokens.size();
         ids.reserve(n);
-        slot.image_keys.clear();
+        s.image_keys.clear();
         for (size_t i = 0; i < n;) {
             if (t.tokens[i] != LLAMA_TOKEN_NULL) {
                 ids.push_back(t.tokens[i]);
@@ -626,7 +778,7 @@ struct strata_context_impl {
                 err = "only pictures are supported, not audio or video";
                 return false;
             }
-            const auto rows = picture_rows(ch, t.id, (int) slot.image_keys.size() + 1, err);
+            const auto rows = picture_rows(ch, t.id, (int) s.image_keys.size() + 1, err);
             if (rows == nullptr) {
                 return false;
             }
@@ -635,7 +787,7 @@ struct strata_context_impl {
                 return false;
             }
             ids.insert(ids.end(), (size_t) rows->n_tok, image_pad_id);
-            slot.image_keys.push_back(strata_frontend::PictureCache::engine_key(chunk_id(ch)));
+            s.image_keys.push_back(strata_frontend::PictureCache::engine_key(chunk_id(ch)));
             i += (size_t) rows->n_tok;
         }
         return true;
@@ -802,6 +954,18 @@ struct strata_context_impl {
         if (!swap_up(err)) {
             return false;
         }
+#ifdef _WIN32
+        char temp_path[MAX_PATH];
+        char name[MAX_PATH];
+        if (GetTempPathA(MAX_PATH, temp_path) == 0 ||
+            GetTempFileNameA(temp_path, "upic", 0, name) == 0) {
+            err = "cannot create the picture file";
+            return false;
+        }
+        std::FILE * f = std::fopen(name, "wb");
+        const bool wrote = f != nullptr && std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+        if (f != nullptr) { std::fclose(f); }
+#else
         char name[] = "/tmp/unbiased-strata-picture-XXXXXX";
         const int fd = ::mkstemp(name);
         if (fd < 0) {
@@ -811,10 +975,15 @@ struct strata_context_impl {
         std::FILE * f = ::fdopen(fd, "wb");
         const bool wrote = f != nullptr && std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
         if (f != nullptr) { std::fclose(f); } else { ::close(fd); }
+#endif
         const std::string rows_name = std::string(name) + ".rows";
         std::string reply;
         bool ok = wrote && worker->command(std::string("ENC ") + name + " " + rows_name, "OK", reply, err, 120000);
+#ifdef _WIN32
+        _unlink(name);
+#else
         ::unlink(name);
+#endif
         if (!wrote) {
             err = "cannot write the picture file";
         }
@@ -836,7 +1005,11 @@ struct strata_context_impl {
                 err = "cannot read the GPU encoder's rows";
             }
         }
+#ifdef _WIN32
+        _unlink(rows_name.c_str());
+#else
         ::unlink(rows_name.c_str());
+#endif
         swap_last_ms = Engine::now_ms();
         if (!ok) {
             return false;
@@ -892,33 +1065,65 @@ struct strata_context_impl {
         return std::fwrite(r.embd.data(), sizeof(float), r.embd.size(), f) == r.embd.size();
     }
 
-    void cancel_current() {
-        if (!slot.active() || slot.cancelled) {
+    void cancel_slot(int idx) {
+        if (idx < 0 || idx >= (int) slots.size()) return;
+        Slot & s = slots[(size_t) idx];
+        if (!s.active() || s.cancelled) {
             return;
         }
-        SRV_INF("task %d: cancelled by the client, stopping the engine's request\n", slot.task->id);
-        slot.cancelled = true;
-        if (!engine.stop()) {
+        SRV_INF("task %d (slot %d): cancelled by the client, stopping the engine's request\n", s.task->id, idx);
+        s.cancelled = true;
+        bool ok = true;
+        if (s.mode == Slot::BATCH_DECODING) {
+            ok = engine.bstop(s.engine_slot);
+        } else if (ctl_slot == idx) {
+            ok = engine.stop();
+        }
+        if (!ok) {
             // the engine is gone; the supervisor will report it
-            slot.release();
+            if (ctl_slot == idx) ctl_slot = -1;
+            s.release();
         }
     }
 
     void handle_line(const EngineLine & line) {
         switch (line.kind) {
             case EngineLine::TOKEN:
-                if (!slot.cancelled && slot.has_next_token) {
-                    on_token(line.token);
+                if (ctl_slot >= 0) {
+                    Slot & s = slots[(size_t) ctl_slot];
+                    if (s.active() && !s.cancelled && s.has_next_token) {
+                        on_token(s, line.token);
+                    }
+                }
+                break;
+
+            case EngineLine::BTOKEN:
+                if (line.slot >= 0 && line.slot < (int) slots.size()) {
+                    Slot & s = slots[(size_t) line.slot];
+                    if (s.active() && !s.cancelled && s.has_next_token) {
+                        on_token(s, line.token);
+                    }
                 }
                 break;
 
             case EngineLine::RESUME:
-                slot.stats.n_prompt_cached = (uint64_t) line.n;
+                if (ctl_slot >= 0) {
+                    Slot & s = slots[(size_t) ctl_slot];
+                    if (s.active() && !s.is_promoted) {
+                        s.stats.n_prompt_cached = (uint64_t) line.n;
+                    }
+                }
                 break;
 
             case EngineLine::PP:
-                if (!slot.cancelled && slot.task->params.stream && slot.task->params.return_progress) {
-                    send_partial_response(completion_token_output{}, /* is_progress */ true, false, line.pp_done);
+                if (ctl_slot >= 0) {
+                    Slot & s = slots[(size_t) ctl_slot];
+                    if (s.active() && !s.is_promoted) {
+                        live_prefill_update(s, line);
+                        if (!s.cancelled && s.task->params.stream && s.task->params.return_progress) {
+                            send_partial_response(s, completion_token_output{}, /* is_progress */ true, false, line.pp_done);
+                        }
+                    }
                 }
                 break;
 
@@ -926,20 +1131,42 @@ struct strata_context_impl {
                 on_done(line);
                 break;
 
+            case EngineLine::BADM:
+                on_badm(line);
+                break;
+
+            case EngineLine::BDONE:
+                on_bdone(line);
+                break;
+
             case EngineLine::ERR:
-                SRV_ERR("task %d: engine: %s\n", slot.task->id, line.message.c_str());
-                if (!slot.cancelled) {
-                    send_error(*slot.task, "engine: " + line.message, ERROR_TYPE_SERVER);
+                if (ctl_slot >= 0) {
+                    Slot & s = slots[(size_t) ctl_slot];
+                    live_line_clear(s);
+                    SRV_ERR("task %d (slot %d): engine: %s\n", s.task->id, ctl_slot, line.message.c_str());
+                    if (!s.cancelled) {
+                        send_error(*s.task, "engine: " + line.message, ERROR_TYPE_SERVER);
+                    }
+                    const int idx = ctl_slot;
+                    ctl_slot = -1;
+                    finish_slot(idx);
+                } else {
+                    SRV_ERR("engine error (no active ctl_slot): %s\n", line.message.c_str());
                 }
-                finish_slot();
                 break;
 
             case EngineLine::EOF_:
                 SRV_ERR("%s", "the engine closed its output during a request\n");
-                if (!slot.cancelled) {
-                    send_error(*slot.task, "the engine exited during the request", ERROR_TYPE_UNAVAILABLE);
+                for (size_t i = 0; i < slots.size(); ++i) {
+                    Slot & s = slots[i];
+                    if (!s.active()) continue;
+                    live_line_clear(s);
+                    if (!s.cancelled) {
+                        send_error(*s.task, "the engine exited during the request", ERROR_TYPE_UNAVAILABLE);
+                    }
+                    s.release();
                 }
-                finish_slot();
+                ctl_slot = -1;
                 engine_dead = true;
                 queue_tasks.terminate();
                 break;
@@ -955,50 +1182,116 @@ struct strata_context_impl {
         }
     }
 
-    bool accept_special_token(llama_token token) const {
+    bool accept_special_token(const Slot & s, llama_token token) const {
         return params.special ||
-            slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
+            s.task->params.sampling.preserved_tokens.find(token) != s.task->params.sampling.preserved_tokens.end();
+    }
+
+    // the live lines on the terminal are for a console only: a redirected stderr would collect every update
+    static bool live_console() {
+        static const bool console = [] {
+#ifdef _WIN32
+            return _isatty(_fileno(stderr)) != 0;
+#else
+            return ::isatty(fileno(stderr)) != 0;
+#endif
+        }();
+        return console;
+    }
+
+    // A live prompt-reading speed on the terminal, rewritten in place at each of the engine's PP lines.
+    void live_prefill_update(Slot & s, const EngineLine & l) {
+        if (!s.active() || s.cancelled || !live_console() || active_count() > 1) {
+            return;
+        }
+        const double    dms = l.pp_ms - s.live_pp_ms;
+        const long long dn  = l.pp_done - s.live_pp_done;
+        const double now_tps = s.live_pp_ms > 0.0 && dms > 0.0 && dn > 0 ? 1000.0 * (double) dn / dms : l.pp_tps;
+        std::fprintf(stderr, "[prefill] %7lld /%7lld tok | now %6.1f tok/s | avg %6.1f tok/s    \r", l.pp_done, l.pp_total, now_tps, l.pp_tps);
+        std::fflush(stderr);
+        s.live_pp_done   = l.pp_done;
+        s.live_pp_ms     = l.pp_ms;
+        s.live_line_open = true;
+    }
+
+    // A live decode speed on the terminal: one line rewritten in place once a second while tokens arrive.
+    void live_decode_update(Slot & s) {
+        if (!live_console() || active_count() > 1) {
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (s.stats.n_gen == 1) {
+            live_line_clear(s);   // the prefill line is wider than the decode line that replaces it
+            s.live_t0 = s.live_t_mark = now;
+            s.live_n_mark = 1;
+            return;
+        }
+        const double since_mark = std::chrono::duration<double>(now - s.live_t_mark).count();
+        if (since_mark < 1.0) {
+            return;
+        }
+        const double since_start = std::chrono::duration<double>(now - s.live_t0).count();
+        const uint64_t n_gen = (uint64_t) s.stats.n_gen;
+        std::fprintf(stderr, "[decode] %7llu tok | now %6.1f tok/s | avg %6.1f tok/s    \r", (unsigned long long) n_gen,
+                     (double) (n_gen - s.live_n_mark) / since_mark, (double) (n_gen - 1) / since_start);
+        std::fflush(stderr);
+        s.live_t_mark    = now;
+        s.live_n_mark    = n_gen;
+        s.live_line_open = true;
+    }
+
+    void live_line_clear(Slot & s) {
+        if (s.live_line_open) {
+            std::fprintf(stderr, "%-76s\r", "");
+            std::fflush(stderr);
+            s.live_line_open = false;
+        }
     }
 
     // mirrors post_decode + process_token in server-context.cpp
-    void on_token(llama_token tok) {
-        if (slot.stats.n_gen == 0) {
-            slot.stats.update_prompt_last();
+    void on_token(Slot & s, llama_token tok) {
+        if (s.stats.n_gen == 0) {
+            s.stats.update_prompt_last();
         }
-        slot.stats.n_gen++;
-        slot.stats.update_gen_last();
+        s.stats.n_gen++;
+        s.stats.update_gen_last();
+        live_decode_update(s);
+
+        if ((s.mode == Slot::SOLO || s.mode == Slot::PROMOTING_TO_BATCH) && n_batch_slots >= 2) {
+            s.all_generated_tokens.push_back(tok);
+        }
 
         completion_token_output result;
         result.tok          = tok;
         result.prob         = 1.0f;
-        result.text_to_send = common_token_to_piece(vocab, tok, accept_special_token(tok));
+        result.text_to_send = common_token_to_piece(vocab, tok, accept_special_token(s, tok));
 
         const std::string token_str = result.text_to_send;
-        slot.generated_text += token_str;
-        if (slot.task->params.return_tokens) {
-            slot.generated_tokens.push_back(tok);
+        s.generated_text += token_str;
+        if (s.task->params.return_tokens) {
+            s.generated_tokens.push_back(tok);
         }
-        slot.has_next_token = true;
+        s.has_next_token = true;
 
-        const bool incomplete = validate_utf8(slot.generated_text) < slot.generated_text.size();
+        const bool incomplete = validate_utf8(s.generated_text) < s.generated_text.size();
 
         if (!incomplete) {
-            size_t pos = std::min(slot.n_sent_text, slot.generated_text.size());
-            const std::string str_test = slot.generated_text.substr(pos);
+            size_t pos = std::min(s.n_sent_text, s.generated_text.size());
+            const std::string str_test = s.generated_text.substr(pos);
             bool send_text = true;
 
-            size_t stop_pos = slot.find_stopping_strings(str_test, token_str.size(), true);
+            size_t stop_pos = s.find_stopping_strings(str_test, token_str.size(), true);
             if (stop_pos != std::string::npos) {
-                slot.generated_text.erase(slot.generated_text.begin() + pos + stop_pos, slot.generated_text.end());
-                pos = std::min(slot.n_sent_text, slot.generated_text.size());
-            } else if (slot.has_next_token && !llama_vocab_is_eog(vocab, tok)) {
-                stop_pos  = slot.find_stopping_strings(str_test, token_str.size(), false);
+                s.generated_text.erase(s.generated_text.begin() + pos + stop_pos, s.generated_text.end());
+                pos = std::min(s.n_sent_text, s.generated_text.size());
+            } else if (s.has_next_token && !llama_vocab_is_eog(vocab, tok)) {
+                stop_pos  = s.find_stopping_strings(str_test, token_str.size(), false);
                 send_text = stop_pos == std::string::npos;
             }
 
             if (send_text) {
-                result.text_to_send = slot.generated_text.substr(pos, std::string::npos);
-                slot.n_sent_text += result.text_to_send.size();
+                result.text_to_send = s.generated_text.substr(pos, std::string::npos);
+                s.n_sent_text += result.text_to_send.size();
             } else {
                 result.text_to_send = "";
             }
@@ -1006,89 +1299,202 @@ struct strata_context_impl {
             // A token can end mid-character. Its ID is ready even while its text is buffered.
             result.text_to_send.clear();
         }
-        if (slot.task->params.stream && (!incomplete || slot.task->params.return_tokens)) {
-            send_partial_response(result, false, false);
+        if (s.task->params.stream && (!incomplete || s.task->params.return_tokens)) {
+            send_partial_response(s, result, false, false);
         }
 
-        if (slot.stats.n_gen > 0 && slot.has_next_token && !slot.has_budget()) {
-            slot.stop           = STOP_TYPE_LIMIT;
-            slot.has_next_token = false;
+        if (s.stats.n_gen > 0 && s.has_next_token && !s.has_budget()) {
+            s.stop           = STOP_TYPE_LIMIT;
+            s.has_next_token = false;
         }
         if (result.text_to_send.find('\n') != std::string::npos) {
-            slot.has_new_line = true;
+            s.has_new_line = true;
         }
         if (llama_vocab_is_eog(vocab, tok)) {
-            slot.stop           = STOP_TYPE_EOS;
-            slot.has_next_token = false;
+            s.stop           = STOP_TYPE_EOS;
+            s.has_next_token = false;
         }
 
-        // a stop the engine does not know about (stop string, our limit): tell it, keep draining to its DONE
-        if (!slot.has_next_token && slot.stop != STOP_TYPE_EOS && !slot.stop_sent) {
-            slot.stop_sent = true;
-            engine.stop();
+        // a stop the engine does not know about (stop string, our limit): tell it, keep draining to its DONE/BDONE
+        if (!s.has_next_token && s.stop != STOP_TYPE_EOS && !s.stop_sent) {
+            if (s.mode == Slot::BATCH_DECODING) {
+                s.stop_sent = true;
+                engine.bstop(s.engine_slot);
+            } else if (s.mode == Slot::SOLO || s.mode == Slot::PROMOTING_TO_BATCH) {
+                s.stop_sent = true;
+                engine.stop();
+            }
+            // In Slot::ADMITTING, wait for BADM and send BSTOP there if cont == 1.
+        }
+        // If a solo request just produced its first token while another request is queued, promote now.
+        if (s.mode == Slot::SOLO && s.stats.n_gen == 1) {
+            maybe_promote_solo();
         }
     }
 
-    void on_done(const EngineLine & d) {
-        if (!slot.active()) {
-            return;
+    void finalize_done(int idx, const EngineLine & d) {
+        Slot & s = slots[(size_t) idx];
+        const server_task & t = *s.task;
+        if (s.stats.t_prompt_last == 0) {
+            s.stats.update_prompt_last();
         }
-        const server_task & t = *slot.task;
-        // the engine's own clock: prompt and decode times as it measured them
-        SRV_INF("task %d: DONE produced=%lld prompt=%lld prompt_ms=%.1f decode_ms=%.1f finish=%s drafts=%lld/%lld reused=%lld\n",
-                t.id, d.produced, d.prompt_n, d.prompt_ms, d.decode_ms, d.finish.c_str(), d.draft_accepted, d.draft_offered, d.reused);
-
-        if (d.prompt_n != (long long) t.n_tokens()) {
-            // the engine answered for another prompt: never pass that off as this request's reply
-            SRV_ERR("task %d: engine prompt size mismatch: sent %d, engine reports %lld; refusing the response\n", t.id, t.n_tokens(), d.prompt_n);
-            if (!slot.cancelled) {
-                send_error(t, "engine response prompt size mismatch", ERROR_TYPE_SERVER);
-            }
-            finish_slot();
-            return;
+        if (s.stats.t_gen_last == 0 && s.stats.n_gen > 0) {
+            s.stats.update_gen_last();
         }
-
-        slot.stats.n_prompt_cached    = (uint64_t) std::max<long long>(d.reused, (long long) slot.stats.n_prompt_cached);
-        slot.stats.n_prompt_processed = (uint64_t) std::max<long long>(0, d.prompt_n - (long long) slot.stats.n_prompt_cached);
-        slot.stats.n_draft_tokens     = (uint64_t) d.draft_offered;
-        slot.stats.n_draft_accepted   = (uint64_t) d.draft_accepted;
-        if (slot.stats.t_prompt_last == 0) {
-            slot.stats.update_prompt_last();
-        }
-        if (slot.stats.t_gen_last == 0 && slot.stats.n_gen > 0) {
-            slot.stats.update_gen_last();
-        }
-
-        if (slot.cancelled) {
-            finish_slot();
+        if (s.cancelled) {
+            finish_slot(idx);
             return;
         }
         if (d.finish == "nonfinite") {
             send_error(t, "the engine produced non-finite logits", ERROR_TYPE_SERVER);
-            finish_slot();
+            finish_slot(idx);
             return;
         }
-        if (slot.stop == STOP_TYPE_NONE) {
+        if (s.stop == STOP_TYPE_NONE) {
             if (d.finish == "length") {
-                slot.stop      = STOP_TYPE_LIMIT;
-                slot.truncated = false;
+                s.stop      = STOP_TYPE_LIMIT;
+                s.truncated = false;
             } else {
-                slot.stop = STOP_TYPE_EOS;
+                s.stop = STOP_TYPE_EOS;
             }
         }
-        send_final_response();
-        finish_slot();
+        send_final_response(s);
+        finish_slot(idx);
     }
 
-    void finish_slot() {
-        slot.release();
-        queue_tasks.pop_deferred_task(-1);
+    void on_done(const EngineLine & d) {
+        if (ctl_slot < 0) {
+            return;
+        }
+        const int idx = ctl_slot;
+        Slot & s = slots[(size_t) idx];
+        if (!s.active()) {
+            ctl_slot = -1;
+            return;
+        }
+        const server_task & t = *s.task;
+        live_line_clear(s);
+        // the engine's own clock: prompt and decode times as it measured them
+        SRV_INF("task %d (slot %d): DONE produced=%lld prompt=%lld prompt_ms=%.1f decode_ms=%.1f finish=%s drafts=%lld/%lld reused=%lld\n",
+                t.id, idx, d.produced, d.prompt_n, d.prompt_ms, d.decode_ms, d.finish.c_str(), d.draft_accepted, d.draft_offered, d.reused);
+
+        if (d.prompt_n != s.sent_prompt_n) {
+            // the engine answered for another prompt: never pass that off as this request's reply
+            SRV_ERR("task %d (slot %d): engine prompt size mismatch: sent %lld, engine reports %lld; refusing the response\n",
+                    t.id, idx, s.sent_prompt_n, d.prompt_n);
+            if (s.mode == Slot::ADMITTING) {
+                s.done_seen = true;
+                s.done_line = d;
+                s.cancelled = true;
+                send_error(t, "engine response prompt size mismatch", ERROR_TYPE_SERVER);
+                return;
+            }
+            if (!s.cancelled) {
+                send_error(t, "engine response prompt size mismatch", ERROR_TYPE_SERVER);
+            }
+            ctl_slot = -1;
+            finish_slot(idx);
+            return;
+        }
+
+        if (!s.is_promoted) {
+            s.stats.n_prompt_cached    = (uint64_t) std::max<long long>(d.reused, (long long) s.stats.n_prompt_cached);
+            s.stats.n_prompt_processed = (uint64_t) std::max<long long>(0, d.prompt_n - (long long) s.stats.n_prompt_cached);
+        }
+        s.stats.n_draft_tokens   += (uint64_t) d.draft_offered;
+        s.stats.n_draft_accepted += (uint64_t) d.draft_accepted;
+
+        if (s.mode == Slot::ADMITTING) {
+            // BGEN always follows DONE with BADM <slot> <0|1>. Wait for BADM before freeing ctl_slot or finalizing.
+            s.done_seen = true;
+            s.done_line = d;
+            return;
+        }
+
+        if (s.mode == Slot::PROMOTING_TO_BATCH) {
+            const bool can_continue = !s.cancelled && !s.stop_sent && s.has_next_token && s.stop == STOP_TYPE_NONE &&
+                                      s.has_budget() && d.finish == "cancel";
+            if (can_continue) {
+                const int32_t left = s.n_predict - (int32_t) s.stats.n_gen;
+                if (left >= 1) {
+                    std::vector<int32_t> combined = s.prompt_ids;
+                    combined.insert(combined.end(), s.all_generated_tokens.begin(), s.all_generated_tokens.end());
+                    const std::string header = gen_header(t, left, std::string(), {}, idx);
+                    if (engine.send_request(header, combined)) {
+                        s.mode          = Slot::ADMITTING;
+                        s.is_promoted   = true;
+                        s.done_seen     = false;
+                        s.sent_prompt_n = (long long) combined.size();
+                        SRV_INF("task %d (slot %d): promoted -> %s (total_ids=%zu, left=%d)\n",
+                                t.id, idx, header.c_str(), combined.size(), left);
+                        return;
+                    }
+                }
+            }
+            ctl_slot = -1;
+            finalize_done(idx, d);
+            return;
+        }
+
+        ctl_slot = -1;
+        finalize_done(idx, d);
+    }
+
+    void on_badm(const EngineLine & b) {
+        if (ctl_slot < 0 || b.slot != ctl_slot) {
+            SRV_WRN("unexpected BADM slot=%d (ctl_slot=%d)\n", b.slot, ctl_slot);
+            return;
+        }
+        const int idx = ctl_slot;
+        ctl_slot = -1;
+        Slot & s = slots[(size_t) idx];
+        if (!s.active()) {
+            maybe_pop_deferred();
+            return;
+        }
+        SRV_INF("task %d (slot %d): BADM cont=%d\n", s.task->id, idx, b.badm_cont ? 1 : 0);
+        if (b.badm_cont) {
+            s.mode = Slot::BATCH_DECODING;
+            if (s.cancelled || (!s.has_next_token && s.stop != STOP_TYPE_NONE)) {
+                if (!s.stop_sent) {
+                    s.stop_sent = true;
+                    engine.bstop(idx);
+                }
+            }
+            maybe_pop_deferred();
+        } else {
+            finalize_done(idx, s.done_line);
+        }
+    }
+
+    void on_bdone(const EngineLine & d) {
+        if (d.slot < 0 || d.slot >= (int) slots.size()) {
+            return;
+        }
+        Slot & s = slots[(size_t) d.slot];
+        if (!s.active()) {
+            return;
+        }
+        const server_task & t = *s.task;
+        live_line_clear(s);
+        SRV_INF("task %d (slot %d): BDONE produced=%lld finish=%s decode_ms=%.1f drafts=%lld/%lld\n",
+                t.id, d.slot, d.produced, d.finish.c_str(), d.decode_ms, d.draft_accepted, d.draft_offered);
+        s.stats.n_draft_tokens   += (uint64_t) d.draft_offered;
+        s.stats.n_draft_accepted += (uint64_t) d.draft_accepted;
+        finalize_done(d.slot, d);
+    }
+
+    void finish_slot(int idx) {
+        if (idx >= 0 && idx < (int) slots.size()) {
+            slots[(size_t) idx].release();
+        }
+        maybe_pop_deferred();
     }
 
     // mirrors send_partial_response in server-context.cpp
-    void send_partial_response(const completion_token_output & tkn, bool is_progress, bool is_begin, long long pp_done = 0) {
+    void send_partial_response(const Slot & s, const completion_token_output & tkn, bool is_progress, bool is_begin, long long pp_done = 0) {
         auto res = std::make_unique<server_task_result_cmpl_partial>();
-        const server_task & t = *slot.task;
+        const server_task & t = *s.task;
 
         res->id    = t.id;
         res->index = t.index;
@@ -1096,9 +1502,9 @@ struct strata_context_impl {
         if (is_progress) {
             res->is_progress        = true;
             res->progress.total     = t.n_tokens();
-            res->progress.cache     = (int32_t) slot.stats.n_prompt_cached;
+            res->progress.cache     = (int32_t) s.stats.n_prompt_cached;
             res->progress.processed = (int32_t) pp_done;
-            res->progress.time_ms   = slot.stats.t_elapsed_us() / 1000;
+            res->progress.time_ms   = s.stats.t_elapsed_us() / 1000;
         }
         if (is_begin) {
             res->is_begin = true;
@@ -1107,9 +1513,9 @@ struct strata_context_impl {
             res->tokens  = { tkn.tok };
         }
 
-        res->n_decoded             = (int32_t) slot.stats.n_gen;
+        res->n_decoded             = (int32_t) s.stats.n_gen;
         res->n_prompt_tokens       = t.n_tokens();
-        res->n_prompt_tokens_cache = (int32_t) slot.stats.n_prompt_cached;
+        res->n_prompt_tokens_cache = (int32_t) s.stats.n_prompt_cached;
         res->post_sampling_probs   = t.params.post_sampling_probs;
 
         res->verbose           = t.params.verbose;
@@ -1117,40 +1523,40 @@ struct strata_context_impl {
         res->oaicompat_model   = t.params.oaicompat_model;
         res->oaicompat_cmpl_id = t.params.oaicompat_cmpl_id;
 
-        if (slot.stop != STOP_TYPE_NONE || t.params.timings_per_token) {
-            res->stats = slot.stats;
+        if (s.stop != STOP_TYPE_NONE || t.params.timings_per_token) {
+            res->stats = s.stats;
         }
         queue_results.send(std::move(res));
     }
 
     // mirrors send_final_response in server-context.cpp
-    void send_final_response() {
+    void send_final_response(Slot & s) {
         auto res = std::make_unique<server_task_result_cmpl_final>();
-        server_task & t = *slot.task;
+        server_task & t = *s.task;
 
         res->id      = t.id;
-        res->id_slot = 0;
+        res->id_slot = s.engine_slot;
         res->index   = t.index;
 
         if (t.params.stream) {
             res->content = "";
             res->tokens  = llama_tokens{};
         } else {
-            res->content = std::move(slot.generated_text);
-            res->tokens  = std::move(slot.generated_tokens);
+            res->content = std::move(s.generated_text);
+            res->tokens  = std::move(s.generated_tokens);
         }
-        res->stats           = slot.stats;
+        res->stats           = s.stats;
         res->prompt          = tokens_to_str(vocab, t.tokens.get_text_tokens());
         res->response_fields = std::move(t.params.response_fields);
 
-        res->truncated             = slot.truncated;
-        res->n_decoded             = (int32_t) slot.stats.n_gen;
+        res->truncated             = s.truncated;
+        res->n_decoded             = (int32_t) s.stats.n_gen;
         res->n_prompt_tokens       = t.n_tokens();
-        res->n_prompt_tokens_cache = (int32_t) slot.stats.n_prompt_cached;
-        res->n_tokens_cached       = t.n_tokens() + (int32_t) slot.stats.n_gen;
-        res->has_new_line          = slot.has_new_line;
-        res->stopping_word         = slot.stopping_word;
-        res->stop                  = slot.stop;
+        res->n_prompt_tokens_cache = (int32_t) s.stats.n_prompt_cached;
+        res->n_tokens_cached       = t.n_tokens() + (int32_t) s.stats.n_gen;
+        res->has_new_line          = s.has_new_line;
+        res->stopping_word         = s.stopping_word;
+        res->stop                  = s.stop;
         res->post_sampling_probs   = t.params.post_sampling_probs;
 
         res->verbose           = t.params.verbose;
@@ -1165,11 +1571,11 @@ struct strata_context_impl {
         res->generation_params = t.params;
 
         // cumulative server metrics
-        metrics.add_prompt(slot.stats.n_prompt_processed, (uint64_t) std::max<double>(0, slot.stats.t_prompt_ms() * 1000));
-        metrics.add_prompt_cached(slot.stats.n_prompt_cached);
-        metrics.predict.add(slot.stats.n_gen, slot.stats.n_gen_steps(), (uint64_t) slot.stats.t_gen_us());
-        metrics.n_draft_tokens   += slot.stats.n_draft_tokens;
-        metrics.n_draft_accepted += slot.stats.n_draft_accepted;
+        metrics.add_prompt(s.stats.n_prompt_processed, (uint64_t) std::max<double>(0, s.stats.t_prompt_ms() * 1000));
+        metrics.add_prompt_cached(s.stats.n_prompt_cached);
+        metrics.predict.add(s.stats.n_gen, s.stats.n_gen_steps(), (uint64_t) s.stats.t_gen_us());
+        metrics.n_draft_tokens   += s.stats.n_draft_tokens;
+        metrics.n_draft_accepted += s.stats.n_draft_accepted;
 
         queue_results.send(std::move(res));
     }
@@ -1347,17 +1753,23 @@ struct strata_context_impl {
                 throw std::invalid_argument("Hy4 does not implement logit_bias or ignore_eos");
             }
             if (engine_is_ik2 || engine_is_inkling_metal) {
-                const auto & s = task.params.sampling;
+                auto & s = task.params.sampling;
                 if (!s.logit_bias.empty() || data.value("ignore_eos", false)) {
                     throw std::invalid_argument("Inkling does not implement logit_bias or ignore_eos");
                 }
                 if (engine_is_ik2 && s.penalty_last_n != 0 &&
                     (s.penalty_repeat != 1.0f || s.penalty_present != 0.0f || s.penalty_freq != 0.0f)) {
-                    throw std::invalid_argument("Inkling CUDA does not implement repetition, presence, or frequency penalties");
+                    SRV_WRN("task %d: Inkling CUDA ignores unsupported penalties (repeat=%g present=%g freq=%g)\n",
+                            task.id, (double) s.penalty_repeat, (double) s.penalty_present, (double) s.penalty_freq);
+                    s.penalty_repeat  = 1.0f;
+                    s.penalty_present = 0.0f;
+                    s.penalty_freq    = 0.0f;
+                    s.penalty_last_n  = 0;
                 }
                 const int limit = engine_is_ik2 ? 1000 : 128;
                 if (s.top_k > limit) {
-                    throw std::invalid_argument("Inkling top_k exceeds the engine limit of " + std::to_string(limit));
+                    SRV_WRN("task %d: Inkling clamping top_k=%d to %d\n", task.id, s.top_k, limit);
+                    s.top_k = limit;
                 }
             }
             if (task.params.n_cmpl > 1) {
@@ -1625,6 +2037,11 @@ bool strata_context::load(common_params & params, std::string & err) {
                 ov[1].tag = LLAMA_KV_OVERRIDE_TYPE_STR;
                 snprintf(ov[1].val_str, sizeof(ov[1].val_str), "%s", "granite-embed-multi-97m");
             }
+        } else if (meta_string("tokenizer.ggml.pre") == "qwen4") {
+            // Qwen4 uses the qwen35 pre-tokenizer split rule; override for pinned llama.cpp.
+            snprintf(ov[1].key, sizeof(ov[1].key), "%s", "tokenizer.ggml.pre");
+            ov[1].tag = LLAMA_KV_OVERRIDE_TYPE_STR;
+            snprintf(ov[1].val_str, sizeof(ov[1].val_str), "%s", "qwen35");
         }
         meta.reset();
         mparams.kv_overrides = ov;
@@ -1656,6 +2073,7 @@ bool strata_context::load(common_params & params, std::string & err) {
                 ? std::string_view(embedded) : std::string_view(chat_template);
             I.inkling_chat = params.use_jinja && source.find("<|content_invoke_tool_json|>") != source.npos &&
                              source.find("<|content_thinking|>") != source.npos;
+            I.qwen4_efforts = params.use_jinja && source.find("('xhigh', 'high', 'low', 'off')") != source.npos;
             if (I.inkling_chat) {
                 if (chat_template.empty()) chat_template = embedded;
                 // The pinned Jinja supports compact JSON separators. The template
@@ -1704,19 +2122,25 @@ bool strata_context::load(common_params & params, std::string & err) {
     }
     const auto & info = I.engine.info();
     I.engine_is_inkling_metal = info.count("engine_kind") && info.at("engine_kind") == "inkling-metal";
+    I.engine_is_inkling = info.count("engine") && info.at("engine").rfind("strata-inkling", 0) == 0;
+    I.engine_slot_read = info.count("slot_read") && info.at("slot_read") == "1";
     I.engine_is_ik2 = info.count("engine_kind") && info.at("engine_kind") == "ik2";
     I.n_ctx = I.engine.max_context() > 0 ? I.engine.max_context() : params.n_ctx;
     if (I.n_ctx <= 0) {
         err = "the engine did not report its context size and -c was not given";
         return false;
     }
+    I.n_batch_slots = I.engine.batch_slots();
+    I.slots.clear();
+    I.slots.resize((size_t) std::max(1, I.n_batch_slots));
+    I.ctl_slot = -1;
     if (!I.engine.can_stop()) {
         LOG_WRN("%s", "the engine does not honour STOP: a cancelled request runs to its end\n");
     }
     for (const auto & kv : I.engine.info()) {
         LOG_INF("engine info: %s=%s\n", kv.first.c_str(), kv.second.c_str());
     }
-    LOG_INF("engine ready: context %lld tokens, model %s\n", I.n_ctx, I.model_name.c_str());
+    LOG_INF("engine ready: context %lld tokens, batch_slots %d, model %s\n", I.n_ctx, std::max(1, I.n_batch_slots), I.model_name.c_str());
 
     I.queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
         return impl->process_new_task(std::move(task), is_yielding);
@@ -1795,7 +2219,8 @@ void strata_context::init_routes(server_http_context & http) {
         }
         // llama.cpp's shape ("status") plus the fields upstream PolyStrata clients (tools/strata_bench.py,
         // its is_strata / wait_ready) look for: "service" and "loaded". The engine only serves once loaded.
-        res->ok({{"status", "ok"}, {"busy", I->slot.active()},
+        res->ok({{"status", "ok"}, {"busy", I->any_active()},
+                 {"slots_total", std::max(1, I->n_batch_slots)}, {"slots_active", I->active_count()},
                  {"service", "strata"}, {"loaded", true},
                  {"model", I->model_name}, {"max_context", I->n_ctx}});
         return res;
@@ -1816,9 +2241,30 @@ void strata_context::init_routes(server_http_context & http) {
         for (const auto & kv : I->chat_caps) {
             caps[kv.first] = kv.second;
         }
+        if (I->qwen4_efforts) {
+            caps["reasoning_effort_levels"] = json::array({"low", "high", "xhigh"});
+        } else if (I->inkling_chat) {
+            caps["reasoning_effort_levels"] = json::array({"minimal", "low", "medium", "high", "xhigh", "max"});
+        } else if (I->engine_is_hy4) {
+            caps["reasoning_effort_levels"] = json::array({"low", "medium", "high"});
+        }
+        const auto & sp = I->params.sampling;
         res->ok(json {
-            {"default_generation_settings", {{"n_ctx", I->n_ctx}}},
-            {"total_slots", 1},
+            {"default_generation_settings", {
+                {"n_ctx", I->n_ctx},
+                {"params", {
+                    {"temperature",       sp.temp},
+                    {"top_k",             sp.top_k},
+                    {"top_p",             sp.top_p},
+                    {"min_p",             sp.min_p},
+                    {"repeat_penalty",    sp.penalty_repeat},
+                    {"presence_penalty",  sp.penalty_present},
+                    {"frequency_penalty", sp.penalty_freq},
+                    {"repeat_last_n",     sp.penalty_last_n},
+                    {"n_predict",         I->params.n_predict},
+                }},
+            }},
+            {"total_slots", std::max(1, I->n_batch_slots)},
             {"model_path", I->model_path},
             {"model_alias", I->model_name},
             {"modalities", {{"vision", I->chat_params.allow_image}, {"audio", false}}},
@@ -1841,6 +2287,32 @@ void strata_context::init_routes(server_http_context & http) {
                 body["reasoning_effort"] = hy4_effort(effort);
                 body["chat_template_kwargs"]["enable_thinking"] = body["reasoning_effort"] != "no_think";
             }
+        } else if (I->qwen4_efforts) {
+            auto kwargs = body.value("chat_template_kwargs", json::object());
+            std::string effort = json_value(body, "reasoning_effort", json_value(kwargs, "reasoning_effort", std::string()));
+            if (effort.empty() && body.contains("reasoning") && body.at("reasoning").is_object()) {
+                effort = json_value(body.at("reasoning"), "effort", std::string());
+            }
+            if (kwargs.contains("enable_thinking") && kwargs.at("enable_thinking").is_boolean() &&
+                !kwargs.at("enable_thinking").get<bool>()) {
+                effort = "off";
+            }
+            if (!effort.empty()) {
+                const std::string mapped = qwen4_effort(effort);
+                if (mapped == "off") {
+                    body["reasoning_effort"] = "none";
+                    body["chat_template_kwargs"]["enable_thinking"] = false;
+                    if (body["chat_template_kwargs"].is_object()) {
+                        body["chat_template_kwargs"].erase("reasoning_effort");
+                    }
+                } else {
+                    body["reasoning_effort"] = mapped;
+                    body["chat_template_kwargs"]["enable_thinking"] = true;
+                    if (body["chat_template_kwargs"].is_object()) {
+                        body["chat_template_kwargs"].erase("reasoning_effort");
+                    }
+                }
+            }
         }
         bool marked = false;
         if (body.contains("messages")) {
@@ -1852,6 +2324,15 @@ void strata_context::init_routes(server_http_context & http) {
         const bool no_thinking = I->inkling_chat &&
             strata_frontend::prepare_inkling_chat(body, I->params.default_template_kwargs);
         json data = oaicompat_chat_params_parse(body, I->chat_params, files);
+        if (I->qwen4_efforts && data.contains("prompt") && data.at("prompt").is_string()) {
+            const std::string pr = data.at("prompt").get<std::string>();
+            const size_t p0 = pr.find("Reasoning effort is set to ");
+            std::string eff_line = p0 != std::string::npos ? pr.substr(p0, std::min<size_t>(40, pr.size() - p0)) : "<not found>";
+            const size_t dot = eff_line.find('.');
+            if (dot != std::string::npos) eff_line.resize(dot + 1);
+            SRV_INF("qwen4 prompt: %s (req reasoning_effort=%s)\n", eff_line.c_str(),
+                    body.contains("reasoning_effort") ? body.at("reasoning_effort").dump().c_str() : "<omitted>");
+        }
         if (I->inkling_chat && !I->params.force_pure_content_parser) {
             auto tools = body.value("tools", json::array());
             if (body.value("tool_choice", json("auto")) == "none") tools.clear();
@@ -1949,17 +2430,61 @@ void strata_context::init_routes(server_http_context & http) {
         return res;
     };
 
-    http.get ("/health",              ex_wrapper(get_health));
-    http.get ("/v1/health",           ex_wrapper(get_health));
-    http.get ("/props",               ex_wrapper(get_props));
-    http.get ("/models",              ex_wrapper(get_models));
-    http.get ("/v1/models",           ex_wrapper(get_models));
-    http.post("/completion",          ex_wrapper(post_completions));
-    http.post("/completions",         ex_wrapper(post_completions));
-    http.post("/v1/completions",      ex_wrapper(post_completions_oai));
-    http.post("/chat/completions",    ex_wrapper(post_chat_completions));
-    http.post("/v1/chat/completions", ex_wrapper(post_chat_completions));
-    http.post("/tokenize",            ex_wrapper(post_tokenize));
-    http.post("/detokenize",          ex_wrapper(post_detokenize));
-    http.post("/apply-template",      ex_wrapper(post_apply_template));
+    auto post_anthropic_messages = [I, parse_chat](const server_http_req & req) {
+        std::vector<raw_buffer> files;
+        std::vector<std::pair<size_t, size_t>> plain;
+        const json raw_body = json::parse(req.body);
+        json body = server_chat_convert_anthropic_to_oai(raw_body);
+        if (raw_body.contains("thinking") && raw_body.at("thinking").is_object()) {
+            const std::string ttype = json_value(raw_body.at("thinking"), "type", std::string());
+            if (ttype == "disabled") {
+                body["reasoning_effort"] = "none";
+            }
+        }
+        if (raw_body.contains("output_config") && raw_body.at("output_config").is_object()) {
+            const std::string eff = json_value(raw_body.at("output_config"), "effort", std::string());
+            if (!eff.empty()) {
+                body["reasoning_effort"] = eff;
+            }
+        }
+        json body_parsed = parse_chat(body, files, plain);
+        return I->handle_completions(req, body_parsed, files, TASK_RESPONSE_TYPE_ANTHROPIC, plain);
+    };
+
+    auto post_anthropic_count_tokens = [I, parse_chat](const server_http_req & req) {
+        auto res = I->create_response();
+        std::vector<raw_buffer> files;
+        std::vector<std::pair<size_t, size_t>> plain;
+        const json raw_body = json::parse(req.body);
+        json body = server_chat_convert_anthropic_to_oai(raw_body);
+        json data = parse_chat(body, files, plain);
+        const auto & prompt = data.at("prompt");
+        size_t n_tok = 0;
+        if (!plain.empty() && prompt.is_string()) {
+            n_tok = I->tokenize_prompt(prompt.get<std::string>(), plain, files).size();
+        } else if (I->mctx != nullptr && !files.empty()) {
+            n_tok = process_mtmd_prompt(I->mctx, prompt.get<std::string>(), files, I->init_opt).size();
+        } else {
+            auto inputs = tokenize_input_prompts(I->vocab, I->mctx, prompt, true, true, I->init_opt);
+            n_tok = inputs.empty() ? 0 : inputs[0].size();
+        }
+        res->ok(json{{"input_tokens", n_tok}});
+        return res;
+    };
+
+    http.get ("/health",                    ex_wrapper(get_health));
+    http.get ("/v1/health",                 ex_wrapper(get_health));
+    http.get ("/props",                     ex_wrapper(get_props));
+    http.get ("/models",                    ex_wrapper(get_models));
+    http.get ("/v1/models",                 ex_wrapper(get_models));
+    http.post("/completion",                ex_wrapper(post_completions));
+    http.post("/completions",               ex_wrapper(post_completions));
+    http.post("/v1/completions",            ex_wrapper(post_completions_oai));
+    http.post("/chat/completions",          ex_wrapper(post_chat_completions));
+    http.post("/v1/chat/completions",       ex_wrapper(post_chat_completions));
+    http.post("/v1/messages",               ex_wrapper(post_anthropic_messages));
+    http.post("/v1/messages/count_tokens",  ex_wrapper(post_anthropic_count_tokens));
+    http.post("/tokenize",                  ex_wrapper(post_tokenize));
+    http.post("/detokenize",                ex_wrapper(post_detokenize));
+    http.post("/apply-template",            ex_wrapper(post_apply_template));
 }
