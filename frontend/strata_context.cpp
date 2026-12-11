@@ -2487,4 +2487,7 @@ void strata_context::init_routes(server_http_context & http) {
     http.post("/tokenize",                  ex_wrapper(post_tokenize));
     http.post("/detokenize",                ex_wrapper(post_detokenize));
     http.post("/apply-template",            ex_wrapper(post_apply_template));
+    http.get ("/v1/stream",                 ex_wrapper(server_stream_make_get_handler()));
+    http.post("/v1/streams/lookup",         ex_wrapper(server_stream_make_lookup_handler()));
+    http.del ("/v1/stream",                 ex_wrapper(server_stream_make_delete_handler()));
 }
